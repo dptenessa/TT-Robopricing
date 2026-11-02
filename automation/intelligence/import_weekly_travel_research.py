@@ -12,6 +12,7 @@ import argparse
 import csv
 import hashlib
 import json
+import re
 import sqlite3
 import sys
 from datetime import date, datetime, timedelta, timezone
@@ -31,7 +32,24 @@ from event_matching import scoreable
 VERSION = "1.0.0-weekly-agent-import"
 ROOT = Path(__file__).resolve().parent
 DEFAULT_DB = ROOT / "events.db"
-DEFAULT_REPORT = ROOT / "inbox" / "weekly_travel_research.json"
+REPORT_DIR = ROOT.parents[1] / "inputs" / "travel_research"
+DEFAULT_REPORT = REPORT_DIR / "weekly_travel_research.json"
+
+
+def default_report() -> Path:
+    """Use the same latest-dated report selection as the Intelligence launcher."""
+    candidates = []
+    for path in REPORT_DIR.glob("weekly_travel_research_*.json"):
+        match = re.fullmatch(r"weekly_travel_research_(\d{6})\.json", path.name)
+        if not match:
+            continue
+        try:
+            stamp = datetime.strptime(match.group(1), "%y%m%d").date()
+        except ValueError:
+            continue
+        candidates.append((stamp, path))
+    return max(candidates, default=(None, DEFAULT_REPORT), key=lambda pair: pair[0])[1]
+
 SCHEMA_VERSION = "weekly-travel-research-v1"
 
 
@@ -283,8 +301,8 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--database", type=Path, default=DEFAULT_DB,
                         help="Existing Intelligence events.db; must already exist")
-    parser.add_argument("--input", type=Path, default=DEFAULT_REPORT,
-                        help="Saved weekly_travel_research-v1 JSON report")
+    parser.add_argument("--input", type=Path, default=default_report(),
+                        help="Saved research JSON; default: newest weekly_travel_research_YYMMDD.json in project inputs/travel_research")
     args = parser.parse_args()
     try:
         result = import_report(args.database, args.input)

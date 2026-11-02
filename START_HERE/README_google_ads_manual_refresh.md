@@ -1,30 +1,14 @@
-# Google Ads: simple manual refresh
+# Monthly Google Ads input
 
-Keep the updated `automation/intelligence/import_google_ads_export.py` in place. No restore is needed.
+Use one consolidated Keyword Planner export for all source countries. The Intelligence pipeline imports it automatically.
 
-1. **Open Google Ads → Tools → Planning → Keyword Planner → Get search volume and forecasts.**
-2. **Choose ONE origin country**: Spain, Germany, United States, France or Italy. Use Google Search and the last 12 complete months. Keep the Google Ads interface in English so the download has compatible column names.
-3. **Paste the matching keyword list** from `START_HERE/google_ads_keywords/` (see table below). Get the results.
-4. **Download the historical metrics CSV, including monthly search volumes.** Save it anywhere, including Downloads, and rename it as shown below. Repeat for the other countries you want to refresh.
-5. **Open `START_HERE/5_import_google_ads.py` in VS Code and press Play.** Select the CSV downloads you just made. You can select one file or several together. It imports them into BI and saves dated copies automatically.
-6. **Open the Market Insights launcher. Refresh Sales and route opportunities, then Market Insights.**
+1. Export the monthly keyword metrics with the columns `origin_country`, `original_keyword`, `google_normalized_keyword`, `extraction_date`, `avg_volume_last_12_months`, `year_month`, and `search_volume`.
+2. Save the UTF-8, semicolon-delimited file at the project root in `inputs/google_adwords/google_adwords_YYYYMMDD.csv`, where the date is the extraction date.
+3. Keep earlier deliveries in that folder. The pipeline selects the latest validly named date and checks that every row's `extraction_date` matches it.
+4. Run the normal Intelligence refresh. A changed file triggers its import and downstream route/report recalculations immediately. To import without the pipeline, run `START_HERE/01_import_google_ads.py`.
 
-| Google location | Paste all lines from | Rename the downloaded results to |
-|---|---|---|
-| Spain | `keywords_ES.txt` — Spanish | `google_ads_ES.csv` |
-| Germany | `keywords_DE.txt` — German | `google_ads_DE.csv` |
-| United States | `keywords_US.txt` — English | `google_ads_US.csv` |
-| France | `keywords_FR.txt` — French | `google_ads_FR.csv` |
-| Italy | `keywords_IT.txt` — Italian | `google_ads_IT.csv` |
+Countries are discovered from the file; there is no one-file-per-country requirement. `UK` is normalized to `GB`. Destinations are resolved from `automation/intelligence/inputs/travel_demand/destination_aliases.csv`; unresolved or ambiguous keywords are logged. Add or correct aliases there rather than relying on guesses.
 
-**Example:** for Germany, set the Google location to Germany and paste `keywords_DE.txt`. The countries named in the keywords are the travel destinations.
+Monthly history is stored by extraction date, origin, destination, original keyword and month. Repeated annual averages are counted once per distinct normalized keyword. Zero search volumes are retained; blank values and absent months remain missing. A file with invalid structure or a conflicting duplicate observation is rejected before database updates. Preserve each delivered source file; use a new extraction date when issuing a revised delivery.
 
-The Google interface stays in English; the keyword text is in the local language. The country location is the source market, not the destination.
-
-Choose historical monthly searches, rather than a forecast of clicks or costs. On 22 October 2026, a full-year example is October 2025–September 2026, if those months are available. Use the same historical window for the markets refreshed together.
-
-The importer should show a positive imported row count and 12 monthly columns. If Google shows search-volume ranges instead of numbers, or the import reports an error, keep the file and check that message before continuing.
-
-This is the manual download procedure. It does not need Google Ads API access. Only select fresh downloads: selecting an old file would label that data as collected today.
-
-Official Google guide: https://support.google.com/google-ads/answer/7337243?hl=en
+Ads uses monthly source age and is independent of weekly Trends freshness. No Google Ads API credentials are needed.

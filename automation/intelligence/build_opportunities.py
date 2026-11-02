@@ -403,7 +403,8 @@ def latest_signal(db, as_of, origin, dest, signal_type):
     row = db.execute("""
       SELECT normalized_score FROM demand_observations
       WHERE observed_date<=? AND origin_iso2=? AND destination_iso2=? AND signal_type=?
-      ORDER BY observed_date DESC LIMIT 1
+      ORDER BY CASE WHEN signal_type='baseline_search' AND source='Google Ads Monthly File' THEN 0 ELSE 1 END,
+               observed_date DESC LIMIT 1
     """, (as_of, origin, dest, signal_type)).fetchone()
     return None if not row or row[0] is None else float(row[0])
 

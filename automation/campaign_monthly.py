@@ -41,10 +41,10 @@ def monthly_inputs(database, folder, today):
                 k.year,k.month,k.monthly_searches
                 FROM google_ads_keywords k JOIN (
                   SELECT origin_iso2,MAX(observed_date) stamp FROM google_ads_keywords
-                  WHERE observed_date BETWEEN ? AND ? AND source='Google Ads Keyword Planner'
+                  WHERE observed_date BETWEEN ? AND ? AND source='Google Ads Monthly File'
                   GROUP BY origin_iso2
                 ) latest ON k.origin_iso2=latest.origin_iso2 AND k.observed_date=latest.stamp
-                WHERE k.source='Google Ads Keyword Planner'""",
+                WHERE k.source='Google Ads Monthly File'""",
                 ((today-timedelta(days=59)).isoformat(),today.isoformat())).fetchall()
             keywords=defaultdict(dict)
             for origin,dest,keyword,year,month,value in rows:

@@ -21,7 +21,7 @@ def clean_database(database, backup_path, as_of=None):
     try:
         tables = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
         plans = []
-        def add(table, columns, expression):
+        def add(table, columns, expression, exclude=None):
             if table not in tables:
                 return
             actual = {r[1] for r in db.execute(f'PRAGMA table_info("{table}")')}
@@ -29,16 +29,20 @@ def clean_database(database, backup_path, as_of=None):
                 raise RuntimeError(f"Unexpected schema for {table}; cleanup cancelled")
             # Invalid/unknown dates are retained for review, never guessed.
             predicate = f"julianday({expression}) < julianday(?)"
+            if exclude:
+                predicate += f" AND NOT ({exclude})"
             plans.append((table, predicate, (cutoff,)))
         for table, column in [
             ("google_trends_terms", "refresh_date"),
-            ("demand_observations", "observed_date"),
             ("opportunity_scores", "score_date"),
-            ("google_ads_keywords", "observed_date"),
             ("holiday_periods", "holiday_date"),
             ("radar_processed", "processed_date"),
         ]:
             add(table, [column], f'"{column}"')
+        # Monthly Ads history is source evidence, not a short-lived cache.
+        # Keep its monthly rows and baseline observations even when old.
+        add("demand_observations", ["observed_date", "source"], '"observed_date"',
+            '"source" = \'Google Ads Monthly File\'')
         add("events", ["End_Date", "Start_Date"],
             'COALESCE(NULLIF("End_Date",\'\'),NULLIF("Start_Date",\'\'))')
         if "destination_articles" in tables:

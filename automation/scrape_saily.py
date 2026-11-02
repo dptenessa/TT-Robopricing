@@ -238,7 +238,8 @@ def get_country_links(html: str, country_mapping: dict) -> list[dict]:
     results = []
     seen = set()
 
-    slugs = re.findall(r'/esim-([a-z0-9\-]+)/', html)
+    # Accept both rendered destination links and absolute URLs in sitemap XML.
+    slugs = re.findall(r'(?:https?://(?:www\.)?saily\.com)?/esim-([a-z0-9\-]+)/?', html, re.I)
 
     manual_overrides = {
         "turkiye": "turkey",
@@ -253,9 +254,17 @@ def get_country_links(html: str, country_mapping: dict) -> list[dict]:
         "about-us",
         "blog",
         "help",
+        "ultra-plan",
+        "supported-devices",
+        "phone-number",
+        "voucher",
+        "travel-partners",
+        "glossary",
+        "for-business",
+        "cruise-ships",
     }
 
-    for slug in set(slugs):
+    for slug in sorted(set(slugs)):
         if slug in skip_slugs:
             continue
 
@@ -282,6 +291,34 @@ def get_country_links(html: str, country_mapping: dict) -> list[dict]:
         })
 
     return sorted(results, key=lambda x: x["country"])
+
+
+def discover_country_links(country_mapping: dict) -> list[dict]:
+    html = fetch_html(COUNTRIES_URL)
+    countries = get_country_links(html, country_mapping) if html else []
+    if len(countries) >= 100:
+        return countries
+
+    print(
+        f"[!] Destinations page exposed only {len(countries)} mapped countries; "
+        "trying sitemap fallback"
+    )
+    sitemap = fetch_html(SITEMAP_URL)
+    if not sitemap:
+        return countries
+
+    # Sitemaps may be an index with links to one or more child sitemaps.
+    sitemap_urls = re.findall(r"<loc>\s*(https?://[^<]+)\s*</loc>", sitemap, re.I)
+    sitemap_candidates = [sitemap]
+    sitemap_candidates.extend(
+        fetch_html(url.strip())
+        for url in sitemap_urls
+        if "sitemap" in url.casefold() and url.strip() != SITEMAP_URL
+    )
+    by_iso3 = {item["iso3"]: item for document in sitemap_candidates
+               for item in get_country_links(document, country_mapping)}
+    sitemap_countries = sorted(by_iso3.values(), key=lambda item: item["country"])
+    return sitemap_countries if len(sitemap_countries) > len(countries) else countries
 
 
 def normalize_currency(value) -> str:
@@ -636,14 +673,10 @@ def main():
         print(f"[!] Excel Error: {e}")
         return
 
-    main_html = fetch_html(COUNTRIES_URL)
-    if not main_html:
-        print("[!] Could not fetch Saily destinations page; trying sitemap fallback")
-        main_html = fetch_html(SITEMAP_URL)
-    if not main_html:
+    countries = discover_country_links(country_mapping)
+    if not countries:
         raise RuntimeError("Could not fetch Saily destinations page or sitemap")
 
-    countries = get_country_links(main_html, country_mapping)
     print(f"Matched {len(countries)} countries from Saily")
 
 # DEBUG AUSTRIA-ONLY. CAN BE REMOVED LATER
@@ -704,6 +737,11 @@ def main():
         f"Summary: scraped_countries={scraped_country_count}, "
         f"failed_countries={failed_countries}"
     )
+    if failed_countries:
+        # Country level blocks are common for this source. Keep them visible
+        # in diagnostics while allowing output quality validation to decide
+        # whether the provider scrape is complete enough to combine.
+        print("[!] Some Saily destinations failed; see country log entries above.")
 
 
 if __name__ == "__main__":

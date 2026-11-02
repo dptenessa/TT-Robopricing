@@ -49,3 +49,7 @@ python automation/pricing_pipeline.py --scrape --open-editor
 - `outputs/model_proposals/USD/` and `outputs/model_proposals/EUR/`: generated model proposals.
 - `outputs/manual_prices/`: current, autosaved, and historical manually corrected prices/promos.
 - `outputs/partner_packs/`: default folder for clean partner ZIP exports.
+
+## Intelligence monthly Google Ads input
+
+The Intelligence launcher reads the latest `inputs/google_adwords/google_adwords_YYYYMMDD.csv` delivery. See [the monthly input steps](START_HERE/README_google_ads_manual_refresh.md). Travel-demand collectors reuse successful Trends and holiday results for seven days; any changed input file still invalidates the affected pipeline steps immediately.

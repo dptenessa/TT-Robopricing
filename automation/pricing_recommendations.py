@@ -18,11 +18,6 @@ from openpyxl.styles import Alignment, Font, PatternFill
 from openpyxl.utils import get_column_letter
 
 try:
-    from pricing_book import read_pricing_workbook
-except ImportError:
-    from automation.pricing_book import read_pricing_workbook
-
-try:
     from currency_support import (
         CURRENCIES,
         DEFAULT_EUR_TO_USD,

@@ -5145,6 +5145,20 @@ destinations:
       hu: "Karibi hajóút"
       gr: "Κρουαζιέρα στην Καραϊβική"
       sk: "Karibská plavba"
+    # translations:
+    #   en: Caribbean Highlights
+    #   hr: Karipsko krstarenje
+    #   de: Karibik-Highlights
+    #   fr: Incontournables des Caraïbes
+    #   ja: カリブ海のハイライト
+    #   it: Il meglio dei Caraibi
+    #   es: Lo mejor del Caribe
+    #   pt: Destaques das Caraíbas
+    #   pl: "Atrakcje Karaibów"
+    #   cs: "To nejlepší z Karibiku"
+    #   hu: "Karibi kiemeltek"
+    #   gr: "Κορυφαίοι προορισμοί της Καραϊβικής"
+    #   sk: "To najlepšie z Karibiku"
   LESSER_ANTILLES:
     type: region
     members:

@@ -24,7 +24,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Callable
 
-VERSION = '1.1.0-weekly-agent-research-primary'
+VERSION = '1.1.1-database-pricing-inputs'
 ROOT = Path(__file__).resolve().parents[1]
 
 
@@ -104,7 +104,7 @@ class Step:
     title: str
     script: str
     dependencies: tuple[str, ...] = ()
-    daily: bool = True
+    daily: bool = False
 
 
 STEPS = (
@@ -160,10 +160,13 @@ class Pipeline:
         return self.root / 'outputs/market_analysis/market_prices_annotated_latest.csv'
 
     @property
+    def pricing_database(self):
+        return self.root / 'outputs/promo_planner/promo_schedule.db'
+
+    @property
     def price_book(self):
-        folder = self.root / 'outputs/manual_prices/current'
-        xlsx = folder / 'manual_prices_current.xlsx'
-        return xlsx if xlsx.exists() else folder / 'manual_prices_current.csv'
+        """Compatibility alias: pricing input is the database."""
+        return self.pricing_database
 
     @property
     def sales(self):
@@ -184,7 +187,7 @@ class Pipeline:
 
     def research_report(self):
         """Return the newest dated weekly research JSON, if one is present."""
-        folder = self.intelligence / 'inputs' / 'travel_research'
+        folder = self.root / 'inputs' / 'travel_research'
         candidates = []
         for path in folder.glob('weekly_travel_research_*.json'):
             match = re.fullmatch(r'weekly_travel_research_(\d{6})\.json', path.name)
@@ -242,27 +245,43 @@ class Pipeline:
         data = {}
         config_files = [self.intelligence/'config.py', self.automation/'config.py']
         input_files = list((self.intelligence/'inputs/travel_demand').glob('*.csv'))
+        ads_files = list((self.root/'inputs/google_adwords').glob('google_adwords_*.csv'))
         if key == 'radar':
             files += [self.intelligence/'sources.json', self.intelligence/'destination_coverage.py', self.intelligence/'event_matching.py']
         if key == 'research':
             files += [self.intelligence/'destination_coverage.py', self.intelligence/'event_matching.py',
                       self.intelligence/'inputs/travel_demand/destination_aliases.csv',
-                      self.research_report() or self.intelligence/'inputs/travel_research/weekly_travel_research_YYMMDD.json']
+                      self.research_report() or self.root/'inputs/travel_research/weekly_travel_research_YYMMDD.json']
         if key in ('demand','scores','report'):
             files += config_files + input_files
         if key == 'demand':
-            files += [self.root/'inputs/WS_PPG.csv', self.intelligence/'collector_cache.py']
+            files += [self.root/'inputs/WS_PPG.csv', self.intelligence/'collector_cache.py',
+                      self.intelligence/'import_monthly_google_ads.py']
+            files += ads_files
+            files += [self.root/'START_HERE/google_ads_keywords/keyword_destination_map.csv']
+            data['ads_sources'] = [str(path.relative_to(self.root)) for path in sorted(ads_files)]
         if key == 'scores':
             files += [self.sales, self.intelligence/'event_matching.py']
             data['tables'] = self.table_digest(('demand_observations','events'), exclude_scoring_sales=True)
+        if key in ('pricing', 'report'):
+            # Track committed SQLite WAL data, saved approvals, projection code,
+            # and date boundaries even when no workbook/export has changed.
+            data['pricing_as_of'] = datetime.now().date().isoformat()
+            files += [self.pricing_database, Path(str(self.pricing_database) + '-wal')]
+            files += list((self.pricing_database.parent/'issue_choices').glob('*.json'))
+            files += [self.automation/name for name in (
+                'pricing_snapshot.py', 'pricing_timeline.py', 'pricing_book.py',
+                'pricing_recommendations.py', 'promo_planner/engine.py',
+                'promo_planner/store.py', 'promo_planner/date_price_changes.py')]
         if key == 'pricing':
-            files += [self.price_book, self.market, self.root/'inputs/destinations.yaml', self.root/'inputs/promos.json', self.automation/'market_history.py', self.automation/'currency_support.py']
+            files += [self.pricing_database, self.market, self.root/'inputs/destinations.yaml', self.root/'inputs/promos.json', self.automation/'market_history.py', self.automation/'currency_support.py']
         if key == 'pricing':
             files += list((self.root/'outputs/combined_scrapes/history').glob('*.csv'))
         if key == 'report':
-            files += [self.automation/'campaign_monthly.py', self.sales, self.price_book, self.recommendations, self.market, self.automation/'market_history.py', self.automation/'pipeline_files.py', self.intelligence/'destination_coverage.py', self.intelligence/'event_matching.py', self.root/'inputs/destinations.yaml', self.root/'inputs/promos.json']
+            files += [self.automation/'campaign_monthly.py', self.sales, self.pricing_database, self.recommendations, self.market, self.automation/'market_history.py', self.automation/'pipeline_files.py', self.intelligence/'destination_coverage.py', self.intelligence/'event_matching.py', self.root/'inputs/destinations.yaml', self.root/'inputs/promos.json']
             files += list((self.root/'outputs/combined_scrapes/history').glob('*.csv'))
-            files += list((self.root/'outputs/manual_prices/history').glob('**/manual_prices_*'))
+            files += [self.recommendations.with_suffix('.pricing.json')]
+            files += [self.automation/name for name in ('sales_evolution.py', 'sales_diagnosis.html', 'sales_diagnosis_prices.py', 'sales_mix_groups.js', 'market_provider_direction.js')]
             data['tables'] = self.table_digest(('opportunity_scores','events','destination_articles','destination_article_topics','agent_research_imports','google_ads_keywords','holiday_periods','collector_refresh'))
         data['files'] = [self.file_stamp(f) for f in sorted(set(files)) if not f.is_dir()]
         data['dependencies'] = {dep:self.state.get(dep,{}).get('last_completed') or self.state.get(dep,{}).get('finished_at','') for dep in BY_KEY[key].dependencies}
@@ -279,6 +298,17 @@ class Pipeline:
                 return db.execute(f'SELECT COUNT(*){tail} FROM "{table}"').fetchone()
         except sqlite3.Error:
             return None,None
+
+    def origin_eligible(self, origins):
+        """Use the collector's current route policy for the launcher status view."""
+        from importlib.util import module_from_spec, spec_from_file_location
+        policy_path=self.intelligence/'route_policy.py'
+        spec=spec_from_file_location('launcher_route_policy',policy_path)
+        if not spec or not spec.loader:
+            return []
+        policy=module_from_spec(spec);spec.loader.exec_module(policy)
+        folder=self.intelligence/'inputs/travel_demand'
+        return [origin for origin in origins if policy.origin_allowed(origin,folder)]
 
     def outputs_exist(self, key):
         if key == 'radar':
@@ -305,9 +335,7 @@ class Pipeline:
         if not success:
             return 'Needs run', 'No recorded completed run'
         now=datetime.now().astimezone()
-        if BY_KEY[key].daily and success.date()!=now.date():
-            return 'Needs run', 'Daily refresh due'
-        if not BY_KEY[key].daily and (now-success).total_seconds()>7*86400:
+        if (now-success).total_seconds()>7*86400:
             return 'Needs run', 'Weekly refresh due'
         if self.signature(key)!=entry.get('signature'):
             return 'Needs run', 'Inputs, code or upstream results changed'
@@ -353,13 +381,13 @@ class Pipeline:
             required += [self.database]
             report = self.research_report()
             if report is None:
-                raise RuntimeError('No dated weekly research JSON found in automation/intelligence/inputs/travel_research. Save it as weekly_travel_research_YYMMDD.json.')
+                raise RuntimeError('No dated weekly research JSON found in inputs/travel_research. Save it as weekly_travel_research_YYMMDD.json.')
             required += [report]
         if key=='demand':
             required += [self.root/'inputs/WS_PPG.csv']
             required += [self.intelligence/'inputs/travel_demand'/f for f in ('origins.csv','destination_aliases.csv','origin_keyword_templates.csv','destination_seasonality.csv','origin_market_weights.csv')]
         if key in ('scores','report'): required += [self.database,self.sales,self.intelligence/'inputs/travel_demand/origin_market_weights.csv']
-        if key in ('pricing','report'): required += [self.price_book,self.market]
+        if key in ('pricing','report'): required += [self.pricing_database,self.market]
         if key=='report': required += [self.recommendations]
         missing=[str(x) for x in required if not x.exists()]
         if missing: raise RuntimeError('Missing required input(s):\n'+'\n'.join(missing))
@@ -442,7 +470,7 @@ class Pipeline:
                         assert process.stdout is not None
                         for line in process.stdout:
                             log.write(line);log.flush();emit('line',line.rstrip())
-                            warning_match=re.search(r'^(AI ERR|ERR\b|HOLIDAY ERR|GOOGLE TRENDS (ERR|SKIP)|GOOGLE ADS ERR|SALES (ERR|SKIP)|ORIGIN FILTER SKIP|AGENT RESEARCH WARNING)|Qwen: unavailable',line)
+                            warning_match=re.search(r'^(AI ERR|ERR\b|HOLIDAY ERR|GOOGLE TRENDS (ERR|SKIP)|GOOGLE ADS (ERR|WARNING)|SALES (ERR|SKIP)|ORIGIN FILTER SKIP|AGENT RESEARCH WARNING)|Qwen: unavailable',line)
                             if warning_match:
                                 warnings+=1
                                 category=warning_match.group(0)
@@ -473,7 +501,7 @@ class Pipeline:
 
     def input_summary(self):
         lines=[]
-        for label,path in [('Sales export',self.sales),('Competitor snapshot',self.market),('Current price book',self.price_book),('Events database',self.database)]:
+        for label,path in [('Sales export',self.sales),('Competitor snapshot',self.market),('Pricing database',self.pricing_database),('Events database',self.database)]:
             if path.exists():
                 when=datetime.fromtimestamp(path.stat().st_mtime).strftime('%d %b %Y %H:%M')
                 lines.append(f'{label}: file modified {when}')
@@ -482,7 +510,48 @@ class Pipeline:
             count,latest=self.table_summary(table,column)
             lines.append(f'{label}: {count if count is not None else "missing"} rows; latest observation {latest or "unavailable"}')
         lines.append('Sales input: '+str(self.sales))
-        lines.append('File modification times do not prove source-data freshness. Manual Ads imports remain separate; this launcher does not grant API access.')
+        ads_path=self.root/'inputs/google_adwords'
+        candidates=[]
+        for candidate in ads_path.glob('google_adwords_*.csv'):
+            match=re.fullmatch(r'google_adwords_(\d{8})\.csv',candidate.name)
+            if not match: continue
+            try: candidates.append((datetime.strptime(match.group(1),'%Y%m%d').date(),candidate))
+            except ValueError: continue
+        selected=max(candidates,default=(None,None),key=lambda item:item[0])[1]
+        if selected:
+            stamp=max(candidates,key=lambda item:item[0])[0]
+            valid_stamp=stamp
+            imported_origins=[]
+            try:
+                with sqlite3.connect(self.database.as_uri()+'?mode=ro',uri=True,timeout=2) as db:
+                    if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='google_ads_imports'").fetchone():
+                        latest=db.execute('SELECT extraction_date,origins_json FROM google_ads_imports ORDER BY extraction_date DESC LIMIT 1').fetchone()
+                        if latest:
+                            valid_stamp=datetime.fromisoformat(latest[0]).date()
+                            imported_origins=json.loads(latest[1])
+            except (sqlite3.Error,ValueError,TypeError):
+                pass
+            age=(datetime.now().date()-valid_stamp).days
+            lines.append(f'Monthly Google Ads selected file: {selected.name}; file date {stamp.isoformat()}; last valid import {valid_stamp.isoformat()} ({age} days old)'+(' — monthly update may be due' if age>35 else ''))
+            if imported_origins:
+                eligible=self.origin_eligible(imported_origins)
+                lines.append(f'Imported origins: {", ".join(imported_origins)}; currently origin-eligible under route policy: {", ".join(eligible) or "none"}. Destination route rules also apply.')
+        else:
+            lines.append('Monthly Google Ads source file: none found; prior imported observations are retained')
+            try:
+                with sqlite3.connect(self.database.as_uri()+'?mode=ro',uri=True,timeout=2) as db:
+                    if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='google_ads_imports'").fetchone():
+                        latest=db.execute('SELECT extraction_date,origins_json FROM google_ads_imports ORDER BY extraction_date DESC LIMIT 1').fetchone()
+                        if latest:
+                            stamp=datetime.fromisoformat(latest[0]).date()
+                            age=(datetime.now().date()-stamp).days
+                            origins=json.loads(latest[1])
+                            lines.append(f'Last valid monthly Ads import: {stamp.isoformat()} ({age} days old)'+(' — monthly update may be due' if age>35 else ''))
+                            eligible=self.origin_eligible(origins)
+                            lines.append(f'Imported origins: {", ".join(origins) or "none"}; currently origin-eligible: {", ".join(eligible) or "none"}. Destination route rules also apply.')
+            except (sqlite3.Error,ValueError,TypeError):
+                pass
+        lines.append('Monthly Ads freshness is independent of weekly Trends freshness. Ads are imported from inputs/google_adwords; no Ads API credentials are used.')
         return '\n'.join(lines)
 
 
@@ -500,6 +569,13 @@ def worker(pipeline, key):
         args=[str(p.script(key)),'--database',str(p.database)]
         if key=='research': args += ['--input',str(p.research_report())]
         if key=='demand': args += ['--input-dir',str(p.intelligence/'inputs/travel_demand'),'--portfolio-file',str(p.root/'inputs/WS_PPG.csv')]
+        if key=='demand':
+            ads_dir=p.root/'inputs/google_adwords'
+            if any(ads_dir.glob('google_adwords_*.csv')):
+                sys.path.insert(0,str(Path(__file__).resolve().parent/'intelligence'))
+                from import_monthly_google_ads import import_latest
+                mapping = p.root/'START_HERE/google_ads_keywords/keyword_destination_map.csv'
+                import_latest(p.database, p.intelligence/'inputs/travel_demand', ads_dir, mapping if mapping.is_file() else None)
         if key=='scores': module.SALES_FILE=str(p.sales)
         sys.argv=args
         return module.main() or 0

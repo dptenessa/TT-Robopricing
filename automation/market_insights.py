@@ -66,7 +66,7 @@ MAX_CURRENT_AGE_DAYS = 14   # old observations are not "latest" market movement
 HISTORICAL_BASELINE_DAYS = 56
 HISTORICAL_MIN_OBSERVATIONS = 3
 TREND_WINDOWS = (("latest", "Latest snapshot", None), ("28", "4 weeks", 28), ("56", "8 weeks", 56), ("84", "12 weeks", 84))
-DASHBOARD_VERSION = "history-charts-v33-route-event-fallback"
+DASHBOARD_VERSION = "history-charts-v39-database-pricing-only"
 SALES_LOOKBACK_DAYS = 60
 INTELLIGENCE_DATABASE = Path(
     os.environ.get(
@@ -1419,6 +1419,195 @@ function render(){const pool=data.filter(r=>r.iso===country.value&&r.currency===
 [country,currency,status,plan].forEach(e=>e.addEventListener('change',render));render();})();
 </script>'''
 
+
+def _sales_file_path() -> Path | None:
+    """Resolve the same private sales export used by the campaign workflow."""
+    configured = os.environ.get("TT_INTELLIGENCE_SALES_FILE")
+    if configured:
+        return Path(configured)
+    try:
+        import config  # type: ignore
+        configured = getattr(config, "T_TRAVEL_SALES_FILE", None) or getattr(config, "SALES_FILE", None)
+        if configured:
+            return Path(configured)
+    except ImportError:
+        pass
+    return Path(FILES.sales_master_csv)
+
+
+def _read_pricebook_snapshot(path: Path) -> pd.DataFrame:
+    try:
+        frame = pd.read_excel(path, dtype=object) if path.suffix.lower() in {".xlsx", ".xls", ".xlsm"} else pd.read_csv(path, dtype=object, low_memory=False)
+        return _manual_pricebook_to_recommendation_rows(frame)
+    except Exception as exc:
+        print(f"Skipping unreadable saved price snapshot {path.name}: {exc}")
+        return pd.DataFrame()
+
+
+def _sales_mix_aggregate(path, country_resolver, as_of, *, lookback_days=60, include_daily=False, apply_route_policy=True):
+    """Aggregate locally; identifiers are used only to reject duplicate/reversed lines."""
+    empty = {'routes':{},'skus':{},'destination_skus':{},'as_of':None,'available':False,
+             'note':'Sales export unavailable','history_complete':False,'sku_revenue':{},'destination_units':{},'unmapped_sku_units':{},
+             'daily_skus':{},'daily_unmapped':{},'coverage_start':None}
+    if not path or not Path(path).exists():
+        return empty
+    try:
+        raw = _read_sales_csv(Path(path))
+        needed = {'BuyerCountry','Destination','Quantity','TransactionDate','TransactionType','DocumentStatus'}
+        if not needed.issubset(raw.columns):
+            empty['note'] = 'Sales columns missing: ' + ', '.join(sorted(needed-set(raw.columns)))
+            return empty
+        dates = raw['TransactionDate'].map(_campaign_date)
+        known_dates = [d for d in dates if d is not None and d <= as_of]
+        if not known_dates:
+            return empty
+        last = max(known_dates)
+        earliest = min(known_dates)
+        recent_begin = last - timedelta(days=29)
+        prior_begin = last - timedelta(days=59)
+        window_begin = as_of - timedelta(days=lookback_days-1)
+        types = raw['TransactionType'].fillna('').astype(str).str.strip().str.upper()
+        statuses = raw['DocumentStatus'].fillna('').astype(str).str.casefold()
+        visible_dates = dates.map(lambda day: day is not None and day <= as_of)
+        cancelled = (types.isin(['CANCELLATION','REFUND','REVERSAL']) | statuses.str.contains('cancel|refund|revers',regex=True)) & visible_dates
+        accepted = types.eq('SALE') & statuses.str.strip().isin(['completeddeliveryandsettledinvoice','completed','settled','paid','delivered']) & ~cancelled & visible_dates
+        duplicate_count = 0
+        if 'LineID' in raw:
+            ids = raw['LineID'].fillna('').astype(str).str.strip()
+            cancelled_ids = set(ids[cancelled & ids.ne('')])
+            accepted &= ~ids.isin(cancelled_ids)
+            # Only exact business-line duplicates are collapsed. Conflicting copies are excluded.
+            compare = [c for c in ['LineID','BuyerCountry','Destination','Quantity','TransactionDate',
+                                  'TransactionType','DocumentStatus','PackageSize','ValidityDays','ProductName','TotalAmount','UnitPrice','ConnectXPriceCurrency','Currency','PaymentCurrency','TransactionCurrency'] if c in raw]
+            variants = raw.loc[accepted & ids.ne(''), compare].drop_duplicates()
+            conflicts = set(variants.loc[variants['LineID'].duplicated(keep=False),'LineID'].astype(str))
+            accepted &= ~ids.isin(conflicts)
+            dup = ids.duplicated(keep='first') & ids.ne('')
+            duplicate_count = int((accepted & dup).sum())
+            accepted &= ~dup
+        routes, skus, destination_skus = {}, {}, {}
+        sku_revenue, destination_units, unmapped_sku_units = {}, {}, {}
+        missing_revenue = set()
+        daily_skus, daily_unmapped = {}, {}
+        for index, row in raw.loc[accepted].iterrows():
+            ds = dates.loc[index]
+            if ds is None or ds < window_begin or ds > as_of:
+                continue
+            origin, dest = country_resolver(row['BuyerCountry']), country_resolver(row['Destination'])
+            units = _campaign_number(row['Quantity'])
+            if (apply_route_policy and not route_allowed(origin, dest)) or not dest or units is None or units <= 0:
+                continue
+            key = (origin, dest)
+            item = routes.setdefault(key, {'units':0.0,'recent':0.0,'prior':0.0,'weeks':set()})
+            item['units'] += units
+            destination_units[dest] = destination_units.get(dest,0.0)+units
+            if ds >= recent_begin:
+                item['recent'] += units
+            elif ds >= prior_begin:
+                item['prior'] += units
+            item['weeks'].add((last-ds).days//7)
+            plan = _campaign_plan(row.get('PackageSize')) or _campaign_plan(row.get('ProductName'))
+            days = _campaign_number(row.get('ValidityDays'))
+            if days is None:
+                match = re.search(r'(\d+)\s*days?\b',_text(row.get('ProductName')),re.I)
+                days = float(match.group(1)) if match else None
+            if plan and days and days.is_integer() and 1 <= days <= 30:
+                sk = (origin,dest,plan,int(days))
+                dk = (dest,plan,int(days))
+                skus[sk] = skus.get(sk,0.0)+units
+                destination_skus[dk] = destination_skus.get(dk,0.0)+units
+                if include_daily:
+                    daily_key = (ds.isoformat(), origin or "unknown", *dk)
+                    daily_skus[daily_key] = daily_skus.get(daily_key, 0.0) + units
+                # Match the transaction-master currency used by the pricing editor.
+                currency = next((_text(row.get(field)).upper() for field in
+                                 ('ConnectXPriceCurrency','Currency','PaymentCurrency','TransactionCurrency')
+                                 if _text(row.get(field))), '')
+                amount = _campaign_number(row.get('TotalAmount'))
+                if amount is None:
+                    unit_price = _campaign_number(row.get('UnitPrice'))
+                    if unit_price is not None:
+                        amount = units * unit_price
+                if currency in ('EUR','USD') and amount is not None:
+                    revenue_key = (*dk,currency)
+                    sku_revenue[revenue_key] = sku_revenue.get(revenue_key,0.0)+amount
+                elif currency in ('EUR','USD'):
+                    missing_revenue.add((*dk,currency))
+            else:
+                unmapped_sku_units[dest] = unmapped_sku_units.get(dest,0.0)+units
+                if include_daily:
+                    daily_key = (ds.isoformat(), origin or "unknown", dest)
+                    daily_unmapped[daily_key] = daily_unmapped.get(daily_key, 0.0) + units
+        return {'routes':routes,'skus':skus,'destination_skus':destination_skus,'as_of':last,
+                'available':True,'history_complete':earliest<=prior_begin,
+                'daily_skus':daily_skus,'daily_unmapped':daily_unmapped,'coverage_start':max(earliest,window_begin),
+                'sku_revenue':{key:None if key in missing_revenue else value for key,value in sku_revenue.items()},'destination_units':destination_units,'unmapped_sku_units':unmapped_sku_units,
+                'note':f'Completed sales, {window_begin.isoformat()} to {as_of.isoformat()}; export latest {last.isoformat()}; {duplicate_count} duplicate lines ignored'}
+    except (OSError, ValueError, KeyError, pd.errors.ParserError) as exc:
+        empty['note'] = f'Sales could not be read: {exc}'
+        return empty
+
+
+def _sales_evolution_payload(country_names=None, *, sales_path=None, as_of=None):
+    """Only aggregate quantities leave the local transaction reader."""
+    as_of = as_of or datetime.now().date()
+    names, _weights = _campaign_inputs()
+    names.update(country_names or {})
+    aliases = {re.sub(r'\W+', ' ', v.casefold()).strip(): k for k, v in names.items()}
+    def resolve(value):
+        code = aliases.get(re.sub(r'\W+', ' ', _text(value).casefold()).strip()) or _sales_iso2(value)
+        return code if re.fullmatch(r'[A-Z]{2}', code or '') else ''
+    sales = _sales_mix_aggregate(sales_path if sales_path is not None else _sales_file_path(), resolve,
+                            as_of, lookback_days=180, include_daily=True, apply_route_policy=False)
+    rows = [[stamp, origin, iso, plan, days, units] for (stamp, origin, iso, plan, days), units in sorted(sales['daily_skus'].items())]
+    unmapped = [[stamp, origin, iso, units] for (stamp, origin, iso), units in sorted(sales['daily_unmapped'].items())]
+    countries = sorted({row[2] for row in rows} | {row[2] for row in unmapped})
+    origins = sorted({row[1] for row in rows} | {row[1] for row in unmapped})
+    return dict(as_of=as_of.isoformat(), latest=str(sales['as_of'] or ''),
+                start=str(sales['coverage_start'] or ''), available=sales['available'],
+                countries=[dict(iso=iso, name=names.get(iso, iso)) for iso in countries],
+                origins=[dict(iso=iso, name="Unknown origin" if iso == "unknown" else names.get(iso, iso)) for iso in origins],
+                rows=rows, unmapped=unmapped)
+
+
+def _sales_evolution_html(payload):
+    try:
+        from sales_evolution import render_sales_evolution
+    except ImportError:
+        from automation.sales_evolution import render_sales_evolution
+    return render_sales_evolution(payload)
+
+
+def _recovered_pricing_views_html(recommendations, market, paths, country_names, as_of):
+    """Render the two v34 pricing views from current pipeline outputs and saved local snapshots."""
+    # Reuse the report's trusted exact-duration benchmark/action calculations.
+    pricing_html = _destination_pricing_html(recommendations, market, country_names)
+    match = re.search(r'<script type="application/json" id="pricing-data">(.*?)</script>', pricing_html, re.S)
+    actions = json.loads(match.group(1)) if match else []
+    sales = _campaign_sales(_sales_file_path(), _sales_iso2, as_of)
+    for row in actions:
+        iso, plan, duration = row.get("iso"), row.get("plan"), int(row.get("days") or 0)
+        by_origin = {origin: round(float(units), 1) for (origin, dest, sku_plan, sku_days), units in sales.get("skus", {}).items()
+                     if dest == iso and sku_plan == plan and int(sku_days) == duration}
+        row["units_by_origin"] = by_origin
+        row["units"] = round(sum(by_origin.values()), 1)
+        gap_match = re.search(r"[-+]?\d+(?:\.\d+)?", _text(row.get("gap")))
+        gap_value = float(gap_match.group(0)) / 100 if gap_match and row.get("status") != "unknown" else None
+        row["position"] = ("Unknown" if gap_value is None else
+                            "Competition cheaper" if gap_value > 0.05 else
+                            "T-Travel cheaper" if gap_value < -0.05 else "Similar prices")
+    actions_data = json.dumps(actions, ensure_ascii=False, allow_nan=False).replace("<", "\\u003c")
+    views_html = r'''<section class="card dynamic-table" id="pricing-actions">
+<h2>Pricing actions where we sell</h2><p class="chart-sub">Current recommendation and trusted competitor snapshot, joined to completed sales from the local T-Travel export. Filters change which products are shown; they do not alter prices.</p>
+<div class="campaign-controls"><label>Buyer origin<select id="pa-origin"><option value="all">All buyer origins</option></select></label><label>Sales relevance<select id="pa-scope"><option value="sold">Destinations with sales</option><option value="products">Products with matched sales</option><option value="all">All destinations</option></select></label><label>Destination<select id="pa-destination"><option value="all">All destinations</option></select></label><label>Action<select id="pa-action"><option value="all">All actions</option></select></label><label>Currency<select id="pa-currency"><option>EUR</option><option>USD</option><option value="all">EUR and USD</option></select></label><label>Plan<select id="pa-plan"><option value="all">All plans</option></select></label><label>Duration<select id="pa-days"><option value="all">All durations</option></select></label><label>Price position<select id="pa-position"><option value="all">All positions</option><option>Competition cheaper</option><option>T-Travel cheaper</option><option>Similar prices</option><option>Unknown</option></select></label><label>Search<input id="pa-search" type="search" placeholder="Country, plan, provider…"></label></div>
+<p id="pa-summary" role="status"></p><div class="table-wrap"><table><thead><tr><th>Destination · product</th><th>Currency</th><th>Sales units</th><th>Current net</th><th>Benchmark</th><th>Price position</th><th>Suggested action</th><th>Competitor offers</th></tr></thead><tbody id="pa-body"></tbody></table></div>
+<p class="note">Sales units are completed transactions in the configured export and are not attributed to price changes. Competitiveness and actions use the current trusted market snapshot and the existing recommendation and cost-floor safeguards. No sales or competitor values are inferred.</p></section>
+<script type="application/json" id="pa-data">''' + actions_data + r'''</script>
+<script>(()=>{const d=JSON.parse(document.getElementById('pa-data').textContent),ids=['pa-origin','pa-scope','pa-destination','pa-action','pa-currency','pa-plan','pa-days','pa-position','pa-search'];const el=Object.fromEntries(ids.map(x=>[x,document.getElementById(x)]));const add=(sel,values,label)=>[...new Set(values.filter(Boolean))].sort((a,b)=>String(a).localeCompare(String(b))).forEach(v=>sel.add(new Option(label?label(v):v,v)));add(el['pa-origin'],d.flatMap(r=>Object.keys(r.units_by_origin||{})));add(el['pa-destination'],d.map(r=>r.country+' ('+r.iso+')'),v=>v);el['pa-destination'].querySelectorAll('option').forEach(o=>{if(o.value!=='all')o.value=d.find(r=>r.country+' ('+r.iso+')'===o.value)?.iso||o.value});add(el['pa-action'],d.map(r=>r.action));add(el['pa-plan'],d.map(r=>r.plan));add(el['pa-days'],d.map(r=>r.days));function render(){const origin=el['pa-origin'].value;let rows=d.filter(r=>(el['pa-destination'].value==='all'||r.iso===el['pa-destination'].value)&&(el['pa-currency'].value==='all'||r.currency===el['pa-currency'].value)&&(el['pa-plan'].value==='all'||r.plan===el['pa-plan'].value)&&(el['pa-days'].value==='all'||String(r.days)===el['pa-days'].value)&&(el['pa-action'].value==='all'||r.action===el['pa-action'].value)&&(el['pa-position'].value==='all'||r.position===el['pa-position'].value));rows=rows.map(r=>({...r,shownUnits:origin==='all'?r.units:(r.units_by_origin||{})[origin]||0}));if(el['pa-scope'].value==='sold')rows=rows.filter(r=>r.units>0);if(el['pa-scope'].value==='products')rows=rows.filter(r=>r.shownUnits>0);const q=el['pa-search'].value.toLowerCase();if(q)rows=rows.filter(r=>(r.country+' '+r.iso+' '+r.plan+' '+r.action+' '+(r.offers||[]).join(' ')).toLowerCase().includes(q));document.getElementById('pa-summary').textContent=rows.length+' products shown · '+rows.filter(r=>r.status==='competitive').length+' competitive · '+rows.filter(r=>r.status==='attention').length+' need attention · '+rows.filter(r=>r.status==='unknown').length+' insufficient evidence';const b=document.getElementById('pa-body');b.replaceChildren();rows.forEach(r=>{const tr=document.createElement('tr');const vals=[r.country+' ('+r.iso+') · '+r.plan+' · '+r.days+' days',r.currency,origin==='all'?r.units:r.shownUnits,r.price,r.benchmark,r.position,r.action,(r.offers||[]).join(' | ')||'No comparable offers'];vals.forEach((v,i)=>{const td=document.createElement('td');td.textContent=v==null?'—':v;if(i===5)td.className=r.status==='competitive'?'up':r.status==='attention'?'down':'neutral';tr.append(td)});b.append(tr)});if(!rows.length){const tr=document.createElement('tr'),td=document.createElement('td');td.colSpan=8;td.textContent='No products match these filters.';tr.append(td);b.append(tr)}}ids.slice(0,-1).forEach(x=>el[x].addEventListener('change',render));el['pa-search'].addEventListener('input',render);render()})();</script>
+'''
+    return _sales_evolution_html(_sales_evolution_payload(country_names, as_of=as_of)) + views_html
+
+
 def collect_market_changes(paths: PipelineFiles = FILES) -> pd.DataFrame:
     """Return the latest two observations per stable competitor product."""
     update_market_history(paths)
@@ -2068,29 +2257,18 @@ def _manual_pricebook_to_recommendation_rows(df: pd.DataFrame) -> pd.DataFrame:
 
 
 def _historical_ttravel_prices_on_or_before(paths: PipelineFiles, target_date: str) -> tuple[pd.DataFrame, str]:
-    """Load the most recent saved T-Travel price book on/before target_date."""
-    root = paths.editor_history_root
-    if not root.exists() or not target_date:
+    """Project historical own prices for the exact database date, never an export."""
+    try:
+        from pricing_snapshot import load_pricing_snapshot, pricing_database, PricingHistoryUnavailable
+    except ImportError:
+        from automation.pricing_snapshot import load_pricing_snapshot, pricing_database, PricingHistoryUnavailable
+    if not target_date or not pricing_database(paths.base_dir).is_file():
         return pd.DataFrame(), ""
     try:
-        target = datetime.strptime(str(target_date)[:10], "%Y-%m-%d") + timedelta(days=1) - timedelta(microseconds=1)
-    except ValueError:
+        raw = load_pricing_snapshot(paths.base_dir, as_of=str(target_date)[:10])
+    except PricingHistoryUnavailable:
         return pd.DataFrame(), ""
-
-    candidates: list[tuple[datetime, Path]] = []
-    for pattern in ("manual_prices_*.xlsx", "manual_prices_*.csv"):
-        for path in root.glob(pattern):
-            stamp = _history_price_snapshot_date(path)
-            if stamp and stamp <= target:
-                candidates.append((stamp, path))
-    if not candidates:
-        return pd.DataFrame(), ""
-    stamp, path = max(candidates, key=lambda x: x[0])
-    try:
-        raw = pd.read_excel(path) if path.suffix.lower() in {".xlsx", ".xls"} else pd.read_csv(path, low_memory=False)
-    except Exception:
-        return pd.DataFrame(), ""
-    return _manual_pricebook_to_recommendation_rows(raw), stamp.strftime("%Y-%m-%d")
+    return _manual_pricebook_to_recommendation_rows(raw), str(target_date)[:10]
 
 
 def _competitiveness_trends(
@@ -2105,7 +2283,7 @@ def _competitiveness_trends(
 
     Positive ChangePctPts means T-Travel gained competitiveness (our gap versus
     the best credible market benchmark became smaller). Historical T-Travel
-    price books are used when available. If none exists before a requested
+    database projections are used when available. If none exists before a requested
     window, today's T-Travel prices are held constant and the payload labels the
     result as market-driven only rather than pretending it is a full historical
     position comparison.
@@ -2176,6 +2354,9 @@ def _row_country_codes(row: pd.Series) -> list[str]:
     iso = _text(row.get("ISO")).upper()
     if len(iso) == 2 and iso.isalpha():
         codes.add(iso)
+    unit = _text(row.get("PricingUnitIdUsed")).upper()
+    if len(unit) == 2 and unit.isalpha():
+        codes.add(unit)
     return sorted(codes)
 
 
@@ -2746,10 +2927,29 @@ def market_insights_is_stale(
 
     output_mtime = output_path.stat().st_mtime
     intelligence_path = Path(intelligence_database_path or INTELLIGENCE_DATABASE)
-    for source in (Path(__file__), recommendations_path, paths.market_history_db, paths.market_outlier_audit, intelligence_path):
+    for source in (Path(__file__), *(Path(__file__).with_name(name) for name in ('sales_evolution.py', 'sales_diagnosis.html', 'sales_diagnosis_prices.py', 'market_provider_direction.js')), recommendations_path, paths.market_history_db, paths.market_outlier_audit, intelligence_path):
         if source.exists() and source.stat().st_mtime > output_mtime:
             return True
     return False
+
+
+def _ensure_database_recommendations(paths, recommendations_path, as_of=None):
+    """Never render current own prices from legacy or stale recommendation outputs."""
+    try:
+        from pricing_snapshot import pricing_database, pricing_date
+        from pricing_recommendations import recommendation_outputs_are_stale, generate_recommendations_from_files
+    except ImportError:
+        from automation.pricing_snapshot import pricing_database, pricing_date
+        from automation.pricing_recommendations import recommendation_outputs_are_stale, generate_recommendations_from_files
+    day = pricing_date(as_of)
+    database = pricing_database(paths.base_dir)
+    if not database.is_file():
+        raise FileNotFoundError(f'Pricing database not found: {database}. BI requires the database; Excel/CSV fallback is disabled.')
+    if recommendation_outputs_are_stale(paths, recommendations_path=recommendations_path, as_of=day):
+        print(f'Refreshing recommendations from pricing database for {day}.', flush=True)
+        generate_recommendations_from_files(paths, output_path=recommendations_path,
+            generate_insights=False, annotate_workbook=False, as_of=day)
+    return day
 
 
 def generate_market_insights(
@@ -2758,12 +2958,14 @@ def generate_market_insights(
     recommendations_path: str | Path | None = None,
     output_path: str | Path | None = None,
     intelligence_database_path: str | Path | None = None,
+    as_of=None,
 ) -> Path:
     rec_dir = paths.work_dir / "pricing_recommendations"
     recommendations_path = Path(recommendations_path or (rec_dir / "recommendations_latest.csv"))
     output_path = Path(output_path or (rec_dir / "market_insights_latest.html"))
     output_path.parent.mkdir(parents=True, exist_ok=True)
 
+    pricing_as_of = _ensure_database_recommendations(paths, recommendations_path, as_of)
     history_stats = update_market_history(paths)
     history = history_db_summary(paths.market_history_db)
     latest_market_date = _text(history.get("date_max"))
@@ -2872,7 +3074,7 @@ def generate_market_insights(
         defer_priority=True,
     )
     from campaign_monthly import plan_rows
-    planning_as_of = datetime.now().date()
+    planning_as_of = pricing_as_of
     campaign_products = plan_rows(campaign_products,
         intelligence_database_path or INTELLIGENCE_DATABASE,
         Path(__file__).resolve().parent/'intelligence'/'inputs'/'travel_demand',
@@ -2886,6 +3088,9 @@ def generate_market_insights(
                                                  upcoming_events=upcoming_events,
                                                  weekly_research_html=weekly_research_html)
     campaign_briefs_html += '<details class="card"><summary>Destination coverage overview · 60 days</summary>'+overview_html(coverage,country_name_map)+'</details>'
+    recovered_pricing_views_html = _recovered_pricing_views_html(
+        recs, trusted_market, paths, country_name_map, planning_as_of
+    )
 
     actionable = recs[recs.get("Actionable", False).map(_boolish)].copy() if not recs.empty and "Actionable" in recs.columns else pd.DataFrame()
     rec_up = int((actionable.get("Direction", pd.Series(dtype=str)).astype(str).str.upper() == "UP").sum()) if not actionable.empty else 0
@@ -3020,99 +3225,29 @@ section{margin-top:18px}h2{font-size:18px;margin:0 0 10px}h3{font-size:15px;marg
 </style>
 </head>
 <body>
-<header><h1>T-Travel Market Insights <span class="version">$dashboard_version</span></h1><div class="sub">Generated $generated · trusted SQLite market history + current pricing recommendations</div></header>
+<header><h1>T-Travel Market Insights <span class="version">$dashboard_version</span></h1><div class="sub">Generated $generated · trusted SQLite market history · own prices from pricing database, effective $pricing_as_of</div></header>
 <main>
 <nav class="report-tabs" aria-label="Report sections"><button type="button" id="campaign-tab" aria-controls="campaign-panel" aria-pressed="true">Campaign opportunities</button><button type="button" id="pricing-tab" aria-controls="pricing-panel" aria-pressed="false">Pricing &amp; competitiveness</button></nav>
 <section id="campaign-panel" aria-labelledby="campaign-tab">$campaign_briefs_html</section>
 <section id="pricing-panel" aria-labelledby="pricing-tab" hidden>
-$destination_pricing_html
 <h2>Market overview and price movements</h2>
-<div class="toolbar card"><label for="windowSelect">Market trend window</label><select id="windowSelect"></select><span class="pill">Overall = 10% trimmed mean of ALL trusted matched offers (stable included)</span><span class="pill">Changes are always measured against the latest available price</span><span class="note" style="margin:0">Use longer windows to separate a one-week shock from a sustained market move.</span></div>
-<div class="grid">
- <div class="card kpi"><div class="label" id="directionLabel">Selected overall market</div><div class="value $direction_cls" id="directionValue">$default_trimmed_mean</div><div class="note" id="directionNote">10% trimmed mean across all trusted matched offers (stable included) · $direction_word · median $default_median</div></div>
- <div class="card kpi"><div class="label" id="moverLabel">Selected active movers</div><div class="value $mover_cls" id="moverValue">$default_mover_trimmed_mean</div><div class="note" id="moveNote">10% trimmed mean among materially changed offers · $default_changed of $default_matched changed · <span class="up">↑ $default_up</span> <span class="down">↓ $default_down</span></div></div>
- <div class="card kpi"><div class="label">Data-quality exclusions</div><div class="value warn">$quality_exclusion_count</div><div class="note">$quality_note</div></div>
- <div class="card kpi"><div class="label">Historical observations</div><div class="value">$history_observations</div><div class="note">$history_products comparable product series · $history_min → $history_max</div></div>
- <div class="card kpi"><div class="label">Our recommendations</div><div class="value"><span class="up">↑ $rec_up</span> <span class="down">↓ $rec_down</span></div><div class="note">Exact-duration anchors only</div></div>
+<div class="toolbar card"><label for="windowSelect">Market trend window</label><select id="windowSelect"></select><span class="note" style="margin:0">Market movements follow this window. Pricing actions use the latest trusted snapshot.</span></div>
+<div class="grid market-kpis">
+ <div class="card kpi"><div class="label" id="directionLabel">Overall market</div><div class="value $direction_cls" id="directionValue">$default_trimmed_mean</div><div class="note" id="directionNote">10% trimmed mean · $direction_word · median $default_median</div></div>
+ <div class="card kpi"><div class="label" id="moverLabel">Active movers</div><div class="value $mover_cls" id="moverValue">$default_mover_trimmed_mean</div><div class="note" id="moveNote">$default_changed of $default_matched changed · <span class="up">↑ $default_up</span> <span class="down">↓ $default_down</span></div></div>
+ <div class="card kpi"><div class="label">Provider direction</div><div class="value" id="providerDirection">—</div><div class="note">Providers with rising / falling prices; remaining providers broadly stable.</div></div>
 </div>
-
-<section class="card decision-card">
- <div class="chart-titleline"><div><h2>Supporting route and product evidence</h2><div class="chart-sub">Intelligence route demand is joined to current sales, product competitiveness, competitor price movement, and room above cost floor.</div></div></div>
- <h3>Intelligence route priorities</h3>
- $intelligence_priority_table
- <div class="note">$intelligence_note. Intelligence's route score uses baseline demand (18%), Trends momentum (18%), observed sales (25%), seasonality (10%), events (15%), holiday timing (9%), and distance (5%). The route table uses the latest sufficiently complete score snapshot; event names, audience details and source URLs come from the matched events in the Intelligence database.</div>
- <div class="decision-legend"><span class="pill">High sales / competitive = scale</span><span class="pill">High sales / weak competitiveness = fix price, then scale</span><span class="pill">Low sales / competitive = test demand</span><span class="pill">Low sales / weak competitiveness = deprioritise</span></div>
- <h3>Route-level campaign priority</h3>
- $sales_competitiveness_table
- <div class="note">$sales_competitiveness_note. Sales are completed T-Travel transactions in the latest 60-day window. Competitiveness is destination-level and uses the latest trusted comparable price anchors.</div>
- <h3 style="margin-top:18px">Product and promotion decision</h3>
- <div class="note">The campaign rules above govern the shortlist. The table below is supporting evidence, not an additional campaign ranking.</div>
- $campaign_products_table
- <div class="note">$campaign_products_note</div>
-</section>
-
-<section class="card">
- <div class="chart-titleline"><div><h2>Where T-Travel is most competitive</h2><div class="chart-sub">Current net price versus the best credible benchmark from the latest competitor snapshot only</div></div></div>
- <div class="two">
-  <div><div id="competitivenessCountryChart" class="competitive-chart"></div><div class="note">Benchmark per anchor = the lower of the cheapest trusted exact-duration comparable pack and, for capped plans, the cheapest trusted price/GB × our allowance. At least 2 providers are required. “Very competitive” means our current net price is within 5% of that best benchmark or cheaper. Countries with fewer than 3 comparable anchors are omitted from the chart but remain in the table.</div></div>
-  <div>$competitiveness_country_table<div class="note">Only 1/3/7/10/15/30-day anchors contribute. Capped competitor packs must be 0.5×–2× our GB; one closest-allowance offer per provider is retained (max 5). Only offers present in the latest competitor snapshot contribute; historical prices never enter this benchmark. Quality-excluded rows do not contribute. Regional pricing units are evaluated separately in each covered destination.</div></div>
- </div>
-</section>
-
-<section class="card">
- <div class="chart-titleline"><div><h2>Where T-Travel competitiveness is changing</h2><div class="chart-sub">Change in our gap versus the best credible competitor benchmark; positive = gaining competitiveness</div></div></div>
- <div class="evo-controls" id="evoControls"></div>
- <div id="evoBasis" class="note"></div>
- <div class="evolution-grid">
-  <div><h3>Top 10 gaining competitiveness</h3><div id="competitivenessGainers" class="evolution-chart"></div></div>
-  <div><h3>Top 10 losing competitiveness</h3><div id="competitivenessLosers" class="evolution-chart"></div></div>
- </div>
- <div class="note">Metric = previous gap versus best credible market − current gap versus best credible market, shown in percentage points. A +10 pp result means our relative position improved by 10 points. Historical T-Travel price snapshots are used when available; otherwise the card explicitly labels the comparison as market-driven only.</div>
-</section>
-
-<section class="card method"><h2>Historical quality guard</h2><div>The primary anomaly check compares each current competitor price with the median of its prior <b>$baseline_days days</b> of history, requiring at least <b>$baseline_min observations</b>. This keeps a repeated bad scrape suspicious even if the immediately previous snapshot is already wrong. Where there is not enough history, the engine falls back to latest-vs-previous. Extreme moves of ≥+$extreme_up or ≤$extreme_down are excluded unless peer providers corroborate the direction <b>or</b> the same provider shows a broad same-direction repricing across at least $broad_moves products in $broad_countries countries. Current cross-sectional outliers remain a separate exclusion gate.</div><div class="note">Raw observations are never deleted. The selectable market windows below are for analysis; the 8-week historical median guard is the data-quality baseline used by recommendations.</div></section>
-
-<section class="chart-grid">
- <div class="card chart"><div class="chart-titleline"><div><h2>Market movement by time window</h2><div class="chart-sub">Overall market vs materially changed offers only</div></div></div><div id="windowChart"></div></div>
- <div class="card chart"><div class="chart-titleline"><div><h2>History coverage</h2><div class="chart-sub">Stored competitor observations per snapshot date</div></div></div><div class="spark-wrap" id="timelineChart"></div></div>
-</section>
-
-<section class="card">
- <div class="chart-titleline"><div><h2>Where competitor prices are moving</h2><div class="chart-sub" id="mapSub">Geographic view of overall market movement for the selected period.</div></div></div>
- <div class="map-wrap" id="movementMap"><div class="map-tooltip" id="mapTooltip"></div></div>
- <div class="map-legend"><span><span class="legend-dot" style="background:var(--red)"></span>Overall prices lower</span><span><span class="legend-dot" style="background:#8e9aa6"></span>Broadly stable</span><span><span class="legend-dot" style="background:var(--green)"></span>Overall prices higher</span><span>Bubble size = share of matched offers that changed</span></div>
- <div class="note">Country position uses an offline country centroid. Color uses the 10% trimmed mean across all trusted matched offers, including stable prices. Hover for mover-only change, breadth and coverage.</div>
-</section>
-
-<section class="card">
- <div class="chart-titleline"><div><h2>Where our pricing recommendations are concentrated</h2><div class="chart-sub">Current actionable recommendations by commercial destination · technical coverage is not expanded into extra country signals</div></div></div>
- <div class="two">
-  <div><div id="recommendationCountryChart" class="rec-country-chart"></div><div class="note"><span class="up">Right = price-up recommendations</span> · <span class="down">Left = price-down recommendations</span>. Bar length is recommendation count.</div></div>
-  <div>$recommendation_country_table<div class="note">“Anchors affected” = actionable anchors ÷ all evaluated anchors for that commercial destination. A country appears only when that country pricing unit itself has a recommendation.</div></div>
- </div>
-</section>
-
-<section class="chart-grid">
- <div class="card chart"><div class="chart-titleline"><div><h2>Largest country movements</h2><div class="chart-sub" id="countryChartSub"></div></div></div><div id="countryChart"></div></div>
- <div class="card chart"><div class="chart-titleline"><div><h2>Largest provider movements</h2><div class="chart-sub" id="providerChartSub"></div></div></div><div id="providerChart"></div></div>
-</section>
-
-<section class="card dynamic-table"><h2>Countries with rising competitor prices</h2><input class="table-search" id="risingSearch" type="search" placeholder="Filter table…"><div class="table-wrap"><table><thead><tr><th>ISO</th><th>Country</th><th>Overall trimmed mean</th><th>Movers trimmed mean</th><th>Overall median</th><th>Breadth</th><th>Changed</th><th>Providers</th><th>Latest data</th><th>Baseline data</th></tr></thead><tbody id="risingBody"></tbody></table></div><div class="note">Breadth = (products up − products down) / changed products.</div></section>
-
-<section class="card dynamic-table"><h2>Countries with falling competitor prices</h2><input class="table-search" id="fallingSearch" type="search" placeholder="Filter table…"><div class="table-wrap"><table><thead><tr><th>ISO</th><th>Country</th><th>Overall trimmed mean</th><th>Movers trimmed mean</th><th>Overall median</th><th>Breadth</th><th>Changed</th><th>Providers</th><th>Latest data</th><th>Baseline data</th></tr></thead><tbody id="fallingBody"></tbody></table></div><div class="note">Only trusted, fresh observations contribute.</div></section>
-
-<section class="three">
- <div class="card dynamic-table"><h2>Competitor movement</h2><input class="table-search" id="providerSearch" type="search" placeholder="Filter provider…"><div class="table-wrap"><table><thead><tr><th>Provider</th><th>Overall trimmed mean</th><th>Movers trimmed mean</th><th>Overall median</th><th>Breadth</th><th>Changed</th><th>Up</th><th>Down</th><th>Latest data</th></tr></thead><tbody id="providerBody"></tbody></table></div></div>
- <div class="card"><h2>Recommendations by duration</h2>$days_table</div>
- <div class="card"><h2>Recommendations by plan</h2>$plans_table</div>
-</section>
-
+<details class="card" style="margin-top:14px"><summary><b>History &amp; data quality</b> · $history_observations observations · $history_min → $history_max · $quality_exclusion_count excluded products</summary>
+<p class="note">$quality_note</p>
+<div class="method"><h3>Historical quality guard</h3><p>The primary check compares each current competitor price with the median of its prior <b>$baseline_days days</b> of history, requiring at least <b>$baseline_min observations</b>. Where history is insufficient, the engine falls back to latest-vs-previous. Extreme moves are excluded unless peer providers or broad same-provider repricing corroborate them. Current cross-sectional outliers remain a separate exclusion gate. Raw history is retained.</p></div>
+<section class="chart-grid"><div class="card chart"><div class="chart-titleline"><div><h3>Market movement by time window</h3><div class="chart-sub">Overall market vs materially changed offers</div></div></div><div id="windowChart"></div></div><div class="card chart"><div class="chart-titleline"><div><h3>History coverage</h3><div class="chart-sub">Stored competitor observations per snapshot date</div></div></div><div class="spark-wrap" id="timelineChart"></div></div></section>
+<section class="card"><h3>Data quality — excluded suspicious current prices</h3>$quality_table</section><section class="card"><h3>Provider coverage &amp; freshness</h3>$coverage_table</section>
+<div class="note">Local history: $history_db · $history_providers providers · $history_countries countries · $history_products product series · $imported new/changed files, $skipped already indexed.</div></details>
+<section class="card"><div class="chart-titleline"><div><h2>Where competitor prices are moving</h2><div class="chart-sub" id="mapSub">Geographic view of overall market movement for the selected period.</div></div></div><div class="map-wrap" id="movementMap"><div class="map-tooltip" id="mapTooltip"></div></div><div class="map-legend"><span><span class="legend-dot" style="background:var(--red)"></span>Prices lower</span><span><span class="legend-dot" style="background:#8e9aa6"></span>Broadly stable</span><span><span class="legend-dot" style="background:var(--green)"></span>Prices higher</span><span>Bubble size = share of matched offers that changed</span></div><div class="note">Color uses the 10% trimmed mean across all trusted matched offers, including stable prices. Hover for mover-only change, breadth and coverage.</div></section>
+<section class="chart-grid"><div class="card chart"><div class="chart-titleline"><div><h2>Largest country movements</h2><div class="chart-sub" id="countryChartSub"></div></div></div><div id="countryChart"></div></div><div class="card chart"><div class="chart-titleline"><div><h2>Largest provider movements</h2><div class="chart-sub" id="providerChartSub"></div></div></div><div id="providerChart"></div></div></section>
 <section class="card dynamic-table"><h2>Largest trusted competitor moves</h2><input class="table-search" id="movesSearch" type="search" placeholder="Filter move…"><div class="table-wrap"><table><thead><tr><th>Provider</th><th>ISO</th><th>Country</th><th>Plan</th><th>Days</th><th>GB</th><th>Previous</th><th>Current</th><th>Change</th><th>Previous date</th><th>Current date</th></tr></thead><tbody id="movesBody"></tbody></table></div><div class="note">The table follows the selected time window. Product identity is provider + market + plan + duration + allowance + currency.</div></section>
-
-<section class="card"><h2>Data quality — excluded suspicious current prices</h2>$quality_table<div class="note">For historical-median rows, “Baseline” is the median of prior observations, not a single snapshot. These rows remain in SQLite for audit/review and are excluded only from trusted analytics/recommendations.</div></section>
-<section class="card"><h2>Provider coverage & freshness</h2>$coverage_table<div class="note">Freshness is measured against the newest observation date in the DB: current ≤7 days, watch 8–14 days, stale &gt;14 days. Coverage deltas can reveal partial/failed scrapes.</div></section>
-<section class="card"><h2>Pricing units with the most signals</h2>$units_table<div class="note">Recommendation signals use the current quality-filtered market and are separate from the historical trend window selected above.</div></section>
-<section class="card"><h2>History database</h2><div class="note">Local SQLite DB: $history_db<br>Coverage: $history_min to $history_max · $history_providers providers · $history_countries countries · $history_products comparable product series.<br>Current cross-sectional outlier audit: $audit_rows row(s). On this refresh, $imported source file(s) were new/changed and $skipped were already indexed.</div></section>
+<details class="card"><summary>More market evidence · country and provider breakdowns</summary><section class="card dynamic-table"><h3>Countries with rising competitor prices</h3><input class="table-search" id="risingSearch" type="search" placeholder="Filter table…"><div class="table-wrap"><table><thead><tr><th>ISO</th><th>Country</th><th>Overall trimmed mean</th><th>Movers trimmed mean</th><th>Overall median</th><th>Breadth</th><th>Changed</th><th>Providers</th><th>Latest data</th><th>Baseline data</th></tr></thead><tbody id="risingBody"></tbody></table></div></section><section class="card dynamic-table"><h3>Countries with falling competitor prices</h3><input class="table-search" id="fallingSearch" type="search" placeholder="Filter table…"><div class="table-wrap"><table><thead><tr><th>ISO</th><th>Country</th><th>Overall trimmed mean</th><th>Movers trimmed mean</th><th>Overall median</th><th>Breadth</th><th>Changed</th><th>Providers</th><th>Latest data</th><th>Baseline data</th></tr></thead><tbody id="fallingBody"></tbody></table></div></section><section class="card dynamic-table"><h3>Competitor movement</h3><input class="table-search" id="providerSearch" type="search" placeholder="Filter provider…"><div class="table-wrap"><table><thead><tr><th>Provider</th><th>Overall trimmed mean</th><th>Movers trimmed mean</th><th>Overall median</th><th>Breadth</th><th>Changed</th><th>Up</th><th>Down</th><th>Latest data</th></tr></thead><tbody id="providerBody"></tbody></table></div></section></details>
+$recovered_pricing_views_html
 </section>
 </main>
 <script id="dashboardData" type="application/json">$dashboard_json</script>
@@ -3164,8 +3299,9 @@ function filterTable(id,q){q=q.toLowerCase();document.querySelectorAll('#'+id+' 
 
     html = template.safe_substitute(
         destination_pricing_html=_destination_pricing_html(recs, trusted_market, country_name_map),
+        recovered_pricing_views_html=recovered_pricing_views_html,
         campaign_briefs_html=campaign_briefs_html,
-        generated=escape(generated), dashboard_version=escape(DASHBOARD_VERSION), direction_cls=direction_cls,
+        generated=escape(generated), pricing_as_of=pricing_as_of.isoformat(), dashboard_version=escape(DASHBOARD_VERSION), direction_cls=direction_cls,
         direction_word=escape(direction_word.title()), default_trimmed_mean=_fmt_pct(default_trimmed_mean), default_median=_fmt_pct(default_median),
         default_mover_trimmed_mean=_fmt_pct(default_mover_trimmed_mean), default_mover_median=_fmt_pct(default_mover_median), mover_cls=mover_cls,
         default_up=f"{int(default_payload.get('up', 0)):,}", default_down=f"{int(default_payload.get('down', 0)):,}",

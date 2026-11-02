@@ -42,6 +42,12 @@
     "label": "P7 (-25%)"
   },
     {
+    "promo_code": "P75",
+    "promo_type": "percent",
+    "promo_value": 30,
+    "label": "P75 (-30%)"
+  },
+    {
     "promo_code": "P8",
     "promo_type": "percent",
     "promo_value": 50,

@@ -1,0 +1,290 @@
+{
+  "schema_version": "weekly-travel-research-v1",
+  "report_date": "2026-10-25",
+  "items": [
+    {
+      "title": "Virgin Atlantic launches seasonal nonstop London–Phuket service",
+      "summary": "A three-times-weekly London Heathrow–Phuket service has begun for the 2026–27 UK winter season. TAT says its UK joint-marketing campaign on the route generated 9,079 bookings and at least 5.41 million exposures; this is TAT-reported campaign information, not a forecast for T-Travel sales.",
+      "url": "https://www.tatnews.org/2026/10/tat-welcomes-virgin-atlantic-inaugural-london-heathrow-phuket-flight/",
+      "publisher": "Tourism Authority of Thailand (TAT)",
+      "published_date": "2026-10-19",
+      "importance": "high",
+      "planning_window": "recent_story",
+      "campaign_relevance": "The uploaded November report ranks Germany→Thailand first, while this is an explicitly UK-origin access and campaign development. It supports a separate UK→Phuket test using direct-flight availability; do not treat it as evidence about German travellers.",
+      "destinations": [
+        {
+          "country_iso2": "TH",
+          "topics": ["transport"],
+          "evidence": "Virgin Atlantic flight VS214 from London Heathrow at Phuket International Airport, marking the launch of a new seasonal non-stop service."
+        }
+      ],
+      "audience_segment": "UK travellers (explicitly described in the source)",
+      "interests": "",
+      "events": []
+    },
+    {
+      "title": "Visa and Singapore Tourism Board launch a three-year destination-marketing partnership",
+      "summary": "The partnership plans destination campaigns and visitor-experience offers, with a focus on dining and night-time experiences. Visa says the United States is among Singapore’s largest inbound travel corridors among its cardholders; this is explicit market evidence, but not a claim about T-Travel sales or preferences.",
+      "url": "https://www.stb.gov.sg/about-stb/media-publications/media-centre/visa-partners-singapore-tourism-board-to-strengthen-singapore-s-global-destination-appeal-/",
+      "publisher": "Singapore Tourism Board",
+      "published_date": "2026-10-23",
+      "importance": "medium",
+      "planning_window": "recent_story",
+      "campaign_relevance": "Consider a US→Singapore destination-led test around dining, entertainment and night-time experiences. The uploaded report also ranks Germany→Singapore in its November plan; use the partnership as creative context, not proof of German-origin demand.",
+      "destinations": [
+        {
+          "country_iso2": "SG",
+          "topics": ["business"],
+          "evidence": "Visa and the Singapore Tourism Board (STB) have signed a three-year Memorandum of Understanding (MOU) to strengthen Singapore’s appeal as a preferred travel destination."
+        }
+      ],
+      "audience_segment": "",
+      "interests": "",
+      "events": []
+    },
+    {
+      "title": "Thailand reports mixed visitor-arrival signals as winter travel begins",
+      "summary": "Thailand’s year-to-date foreign arrivals through 17 October were reported down 4.12% year on year, while long-haul arrivals for 11–17 October rose 10.55% week on week. The source specifically reports US arrivals at 18,084 for that week, up 8.18% week on week. These are national and weekly indicators, not Germany→Thailand or T-Travel route demand.",
+      "url": "https://www.nationthailand.com/news/tourism/40072479",
+      "publisher": "The Nation Thailand",
+      "published_date": "2026-10-19",
+      "importance": "medium",
+      "planning_window": "recent_story",
+      "campaign_relevance": "The November report ranks Germany→Thailand first and records 249 completed route units in its 60-day sales window. Keep that route-level evidence primary; use the wider arrivals figures as a reason to test and monitor, not to assume that Thailand is growing for German travellers.",
+      "destinations": [
+        {
+          "country_iso2": "TH",
+          "topics": ["business"],
+          "evidence": "From January 1 to October 17, Thailand received 24,423,680 foreign tourists, representing a 4.12% decline year-on-year."
+        }
+      ],
+      "audience_segment": "",
+      "interests": "",
+      "events": []
+    },
+    {
+      "title": "TCS New York City Marathon",
+      "summary": "The 2026 race is scheduled for 1 November, within days of this research date. The event is city-specific; the country-level Germany→US and US→US route totals in the dashboard do not show how many travellers are going to New York.",
+      "url": "https://www.nyrr.org/tcsnycmarathon",
+      "publisher": "New York Road Runners",
+      "published_date": "2026-03-04",
+      "importance": "medium",
+      "planning_window": "next_30_days",
+      "campaign_relevance": "Only useful for any already-live New York-targeted creative or a short event-week organic message. The event is too close for a new broad campaign build, and country-level route sales must not be presented as New York demand.",
+      "destinations": [
+        {
+          "country_iso2": "US",
+          "topics": ["sport"],
+          "evidence": "Taking place Sunday, Nov. 1, this year’s TCS New York City Marathon will celebrate the 50th anniversary of the iconic five-borough course."
+        }
+      ],
+      "audience_segment": "",
+      "interests": "",
+      "events": [
+        {
+          "country_iso2": "US",
+          "destination": "New York City",
+          "start_date": "2026-11-01",
+          "end_date": "",
+          "event_name": "TCS New York City Marathon"
+        }
+      ]
+    },
+    {
+      "title": "COP31 in Antalya",
+      "summary": "The UN climate conference is scheduled for 9–20 November 2026 in Türkiye. This is a large but specialist conference, not a general leisure event; the exact city-specific travel audience is registered delegates and participants.",
+      "url": "https://unfccc.int/sites/default/files/resource/D_V_cop30.pdf",
+      "publisher": "United Nations Framework Convention on Climate Change (UNFCCC)",
+      "published_date": "2025-11-21",
+      "importance": "medium",
+      "planning_window": "next_30_days",
+      "campaign_relevance": "The uploaded report ranks Germany→Türkiye third, but the event only supports a focused Antalya business-travel or participant message. Do not use it as a reason to promote Türkiye broadly or infer leisure demand.",
+      "destinations": [
+        {
+          "country_iso2": "TR",
+          "topics": ["business"],
+          "evidence": "Accepts with appreciation the offer of the Government of Türkiye to host the thirty-first session of the Conference of the Parties ... from Monday, 9 November, to Friday, 20 November 2026."
+        }
+      ],
+      "audience_segment": "COP31 delegates and registered conference participants",
+      "interests": "",
+      "events": [
+        {
+          "country_iso2": "TR",
+          "destination": "Antalya",
+          "start_date": "2026-11-09",
+          "end_date": "2026-11-20",
+          "event_name": "UN Climate Change Conference (COP31)"
+        }
+      ]
+    },
+    {
+      "title": "Loy Krathong, Burning Candles, and Playing with Fire Festival in Sukhothai",
+      "summary": "The festival is scheduled at Sukhothai Historical Park from 15–24 November, combining Loy Krathong celebrations with a named evening show. This is a specific destination event rather than a Thailand-wide demand signal.",
+      "url": "https://thailand.go.th/public/issue-focus-detail/loy-krathong-burning-candles-and-playing-with-fire-festival-in-sukhothai",
+      "publisher": "Thailand.go.th",
+      "published_date": "2026-05-21",
+      "importance": "high",
+      "planning_window": "next_30_days",
+      "campaign_relevance": "The report’s Germany→Thailand route is its top November priority. Use the festival as a Sukhothai-specific culture angle only if the landing page and itinerary can support travel beyond the main gateway cities.",
+      "destinations": [
+        {
+          "country_iso2": "TH",
+          "topics": ["culture"],
+          "evidence": "the highlight of the Loy Krathong, Burning Candles, and Playing with Fire Festival in Sukhothai Province, 2026, at Sukhothai Historical Park."
+        }
+      ],
+      "audience_segment": "",
+      "interests": "",
+      "events": [
+        {
+          "country_iso2": "TH",
+          "destination": "Sukhothai Historical Park, Sukhothai",
+          "start_date": "2026-11-15",
+          "end_date": "2026-11-24",
+          "event_name": "Loy Krathong, Burning Candles, and Playing with Fire Festival"
+        }
+      ]
+    },
+    {
+      "title": "CNX Loy Krathong Sky Lantern Festival",
+      "summary": "Chiang Mai’s tourism and sports office reports the festival at Miracle Land Mae Taeng on 24–25 November 2026. The source is an official provincial tourism-office announcement in Thai.",
+      "url": "https://chiangmai.mots.go.th/news/6839",
+      "publisher": "Chiang Mai Provincial Office of Tourism and Sports",
+      "published_date": "2026-07-18",
+      "importance": "medium",
+      "planning_window": "next_30_days",
+      "campaign_relevance": "A second Thailand-specific November culture angle, but it is in Mae Taeng, Chiang Mai province. Keep the geography explicit and avoid presenting it as an event in central Chiang Mai or as a nationwide draw.",
+      "destinations": [
+        {
+          "country_iso2": "TH",
+          "topics": ["culture"],
+          "evidence": "จัดขึ้นที่ MIRACLE LAND MAE TAENG ระหว่างวันที่ 24 – 25 พฤศจิกายน 2569"
+        }
+      ],
+      "audience_segment": "",
+      "interests": "",
+      "events": [
+        {
+          "country_iso2": "TH",
+          "destination": "Miracle Land Mae Taeng, Chiang Mai",
+          "start_date": "2026-11-24",
+          "end_date": "2026-11-25",
+          "event_name": "CNX Loy Krathong Sky Lantern Festival"
+        }
+      ]
+    },
+    {
+      "title": "Merano WineFestival",
+      "summary": "The 35th edition runs 6–10 November in Merano, South Tyrol, with wine and food programming. The report’s US→Italy route has 118 completed units in the 60-day window, but that country-level signal does not establish demand for Merano specifically.",
+      "url": "https://www.gamberorosso.it/notizie/settimanale/notizie-trebicchieri/merano-wine-festival-2026-programma-nuovo-osservatorio/",
+      "publisher": "Gambero Rosso",
+      "published_date": "2026-10-15",
+      "importance": "medium",
+      "planning_window": "next_30_days",
+      "campaign_relevance": "Use as a location-specific food and wine creative option for Italy only if Merano is an intended destination. Do not generalize it to all Italy routes or claim that US travellers prefer wine tourism.",
+      "destinations": [
+        {
+          "country_iso2": "IT",
+          "topics": ["food"],
+          "evidence": "Il Kurhaus di Merano si prepara alla nuova edizione del Merano Wine Festival. La kermesse vitivinicola è in programma dal 6 al 10 novembre nel centro altoatesino."
+        }
+      ],
+      "audience_segment": "",
+      "interests": "",
+      "events": [
+        {
+          "country_iso2": "IT",
+          "destination": "Merano, South Tyrol",
+          "start_date": "2026-11-06",
+          "end_date": "2026-11-10",
+          "event_name": "Merano WineFestival"
+        }
+      ]
+    },
+    {
+      "title": "Singapore hosts BTS THE CITY ARIRANG across the city",
+      "summary": "The Singapore Tourism Board says the fan activation runs 1–31 December and builds toward BTS’s four-night National Stadium concert run on 17, 19, 20 and 22 December. The concerts are sold out; the city-wide activations are separate, and further details were still pending in the announcement.",
+      "url": "https://www.stb.gov.sg/about-stb/media-publications/media-centre/singapore-to-host-southeast-asia-s-first-and-only--bts-the-city-arirang-/",
+      "publisher": "Singapore Tourism Board",
+      "published_date": "2026-10-19",
+      "importance": "high",
+      "planning_window": "days_31_to_90",
+      "campaign_relevance": "The report ranks Germany→Singapore tenth for November. Prepare city-break and connectivity creative around the December activation, but do not imply concert tickets are available or that German travellers are BTS fans; official details may still change.",
+      "destinations": [
+        {
+          "country_iso2": "SG",
+          "topics": ["music", "culture"],
+          "evidence": "Singapore Tourism Board (STB) has partnered with HYBE to bring ‘BTS THE CITY ARIRANG’ to Singapore from 1 to 31 December 2026."
+        }
+      ],
+      "audience_segment": "BTS fans from around the world (explicitly described in the source)",
+      "interests": "",
+      "events": [
+        {
+          "country_iso2": "SG",
+          "destination": "Singapore",
+          "start_date": "2026-12-01",
+          "end_date": "2026-12-31",
+          "event_name": "BTS THE CITY ARIRANG SINGAPORE"
+        }
+      ]
+    },
+    {
+      "title": "Wonderfruit 2026",
+      "summary": "The festival returns 3–7 December at The Fields, Siam Country Club, Chonburi. Organizers describe a programme spanning culture, art, music and nature. It is a defined Chonburi/Pattaya-region opportunity, not a country-wide event.",
+      "url": "https://thepattayanews.com/2026/06/19/a-new-decade-rooted-in-the-fields-wonderfruit-announces-its-11th-edition-in-pattaya-this-december/",
+      "publisher": "The Pattaya News (festival announcement)",
+      "published_date": "2026-06-19",
+      "importance": "medium",
+      "planning_window": "days_31_to_90",
+      "campaign_relevance": "A major experience-led Thailand idea for December; use only for a destination-specific campaign and verify ticket and transport availability before activating. The Thailand route score itself is not evidence that travellers are coming for Wonderfruit.",
+      "destinations": [
+        {
+          "country_iso2": "TH",
+          "topics": ["culture", "music", "nature"],
+          "evidence": "Bangkok, Thailand (19 June 2026) – Wonderfruit, Thailand’s annual celebration of culture, art, music and nature, returns for its 11th edition from 3 – 7 December 2026 at The Fields of Siam Country Club."
+        }
+      ],
+      "audience_segment": "",
+      "interests": "",
+      "events": [
+        {
+          "country_iso2": "TH",
+          "destination": "The Fields, Siam Country Club, Chonburi",
+          "start_date": "2026-12-03",
+          "end_date": "2026-12-07",
+          "event_name": "Wonderfruit 2026"
+        }
+      ]
+    },
+    {
+      "title": "Tomorrowland Thailand",
+      "summary": "Thailand’s Tourism Authority confirms the festival’s first full-scale Asian edition at Wisdom Valley, Pattaya, on 11–13 December 2026. TAT describes it as a music event with integrated hotel packages and shuttle transfers; it expects international visitors, but does not identify which origin markets will attend.",
+      "url": "https://www.tatnews.org/2026/02/tat-announces-tomorrowland-thailand-full-scale-asian-debut-in-december-2026/",
+      "publisher": "Tourism Authority of Thailand (TAT)",
+      "published_date": "2026-02-27",
+      "importance": "high",
+      "planning_window": "days_31_to_90",
+      "campaign_relevance": "A high-profile December event in the same destination country as the report’s top Germany→Thailand route. Treat it as a campaign hypothesis for event travellers, not evidence that German customers will attend; check ticket and travel inventory before launching.",
+      "destinations": [
+        {
+          "country_iso2": "TH",
+          "topics": ["music", "culture"],
+          "evidence": "Tomorrowland Thailand, confirming the festival’s first full-scale Asian debut on 11–13 December 2026 at Wisdom Valley, Pattaya, Chon Buri Province."
+        }
+      ],
+      "audience_segment": "Music fans from around the world (explicitly described in the source)",
+      "interests": "",
+      "events": [
+        {
+          "country_iso2": "TH",
+          "destination": "Wisdom Valley, Pattaya, Chon Buri",
+          "start_date": "2026-12-11",
+          "end_date": "2026-12-13",
+          "event_name": "Tomorrowland Thailand"
+        }
+      ]
+    }
+  ]
+}

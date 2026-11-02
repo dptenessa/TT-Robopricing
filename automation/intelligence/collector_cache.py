@@ -28,11 +28,11 @@ def mark(db, source, origin, period, now=None):
                (source,origin,period,time.time() if now is None else now))
 
 def cached_trends(db, observed, origins, history_days, query, force=False, offline=False, now=None):
-    """Reuse historical dates; refresh the trailing three dates every six hours.
+    """Reuse successful history for seven days; force refresh remains available.
 
     query(start_iso,end_iso,origins) returns named BigQuery-like rows. Replace each
     fetched date/origin partition atomically, including successfully empty ones.
-    Old partitions are revalidated weekly to catch late source corrections.
+    Successful data is reused for seven days unless explicitly refreshed.
     """
     ensure_cache_schema(db)
     now=time.time() if now is None else now
@@ -44,7 +44,7 @@ def cached_trends(db, observed, origins, history_days, query, force=False, offli
         stamps=dict(db.execute("SELECT period,checked_at FROM collector_refresh WHERE source='trends-v1' AND origin=? AND period BETWEEN ? AND ?",(origin,dates[0],dates[-1])))
         missing=[]
         for day in dates:
-            ttl=6*3600 if (end-date.fromisoformat(day)).days<3 else 7*86400
+            ttl=7*86400
             if force or day not in stamps or not 0<=now-stamps[day]<ttl:
                 missing.append(day)
         if missing:

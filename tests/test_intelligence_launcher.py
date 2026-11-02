@@ -2,6 +2,7 @@
 import importlib.util
 import inspect
 import json
+import ast
 import os
 from pathlib import Path
 import sqlite3
@@ -9,6 +10,7 @@ import sys
 import tempfile
 import time
 import unittest
+from datetime import date
 
 AUTOMATION=Path(__file__).resolve().parents[1]/'automation'
 sys.path.insert(0,str(AUTOMATION))
@@ -29,24 +31,29 @@ class PipelineTest(unittest.TestCase):
         put(i/'sources.json','[]')
         sales=self.root/'sales.csv';put(sales,'TransactionDate,Quantity\n2026-10-01,5\n')
         self.pipeline.save_settings(str(sales))
+        research_stamp=date.today().strftime('%y%m%d')
+        report=self.root/'inputs/travel_research'/f'weekly_travel_research_{research_stamp}.json'
+        put(report,json.dumps({'report_date':date.today().isoformat(),'items':[]}))
         for name in ('origins.csv','destination_aliases.csv','origin_keyword_templates.csv','destination_seasonality.csv','origin_market_weights.csv'):
             put(i/'inputs/travel_demand'/name,'x\n')
         put(self.root/'inputs/WS_PPG.csv','ISO_Code_A2,country\nTR,Turkey\n')
         put(self.pipeline.price_book,'CurrentNetPrice\n12\n')
         put(self.pipeline.market,'price\n15\n')
-        with sqlite3.connect(self.pipeline.database) as db:
-            db.execute('CREATE TABLE events(id INTEGER PRIMARY KEY,title TEXT)')
+        with sqlite3.connect(self.pipeline.database):pass
         # Scripts assert real execution paths; no network and no external files.
         common='''from pathlib import Path
 import sqlite3,sys
 from datetime import date
 '''
-        put(i/'daily_event_radar.py',common+'''
+        put(i/'import_weekly_travel_research.py',common+'''
 def main():
     dbpath=Path(sys.argv[sys.argv.index('--database')+1])
-    assert dbpath.is_absolute() and Path.cwd()==dbpath.parent
-    with sqlite3.connect(dbpath) as db: db.execute("INSERT INTO events(title) VALUES('Synthetic story')")
-    print('RADAR fixture completed')
+    source=Path(sys.argv[sys.argv.index('--input')+1])
+    assert dbpath.is_absolute() and Path.cwd()==dbpath.parent and source.exists()
+    with sqlite3.connect(dbpath) as db:
+        db.execute('CREATE TABLE IF NOT EXISTS agent_research_imports(id INTEGER PRIMARY KEY, report_date TEXT)')
+        db.execute('INSERT INTO agent_research_imports(report_date) VALUES(?)',(date.today().isoformat(),))
+    print('RESEARCH fixture completed')
 ''')
         put(i/'collect_travel_demand.py',common+'''
 def main():
@@ -55,7 +62,7 @@ def main():
     with sqlite3.connect(dbpath) as db:
         db.execute('CREATE TABLE IF NOT EXISTS demand_observations(observed_date TEXT,signal_type TEXT,normalized_score REAL)')
         db.execute("INSERT INTO demand_observations VALUES(?, 'search_momentum',70)",(date.today().isoformat(),))
-    print('GOOGLE ADS SKIP: manual import remains available')
+        print('GOOGLE ADS: API collection disabled; monthly file import is pipeline-managed')
 ''')
         put(i/'build_opportunities.py',common+'''
 SALES_FILE=None
@@ -92,7 +99,7 @@ class PipelineFiles:
     def test_first_run_order_outputs_and_no_self_invalidation(self):
         before=self.pipeline.price_book.read_bytes()
         keys=self.pipeline.plan()
-        self.assertEqual(keys,['radar','demand','scores','pricing','report'])
+        self.assertEqual(keys,['research','demand','scores','pricing','report'])
         self.assertTrue(self.run_jobs(keys),self.messages)
         self.assertEqual(self.pipeline.price_book.read_bytes(),before)
         self.assertTrue(self.pipeline.report.exists())
@@ -129,8 +136,9 @@ class PipelineFiles:
         self.assertTrue(self.run_jobs(self.pipeline.plan()))
         self.assertEqual(self.pipeline.state['demand']['status'],'warning')
         self.assertNotIn('last_success',self.pipeline.state['demand'])
-        self.assertIn('demand',self.pipeline.plan())
-        self.assertEqual(self.pipeline.statuses()['report'][0],'Needs run')
+        self.assertEqual(self.pipeline.plan(),[])
+        self.assertEqual(self.pipeline.plan('selected','demand'),['demand'])
+        self.assertEqual(self.pipeline.statuses()['report'][0],'Ready*')
 
     def test_selected_report_adds_only_required_prerequisites(self):
         self.assertEqual(self.pipeline.plan('selected','report'),[s.key for s in STEPS])
@@ -142,18 +150,36 @@ class PipelineFiles:
         def emit(kind,line):
             if kind=='updated':self.pipeline.stop.set()
         self.assertFalse(self.pipeline.execute(self.pipeline.plan(),emit))
-        self.assertEqual(self.pipeline.state['radar']['status'],'success')
+        self.assertEqual(self.pipeline.state['research']['status'],'success')
         self.assertNotIn('demand',self.pipeline.state)
 
-    def test_daily_expiry_and_legacy_missing_database(self):
+    def test_seven_day_refresh_and_legacy_missing_database(self):
         self.assertTrue(self.run_jobs(self.pipeline.plan()))
+        recent=(time.time()-86400)
         for step in STEPS:self.pipeline.state[step.key]['last_success']='2020-01-01T10:00:00+00:00'
+        for step in STEPS:self.pipeline.state[step.key]['last_completed']=__import__('datetime').datetime.fromtimestamp(recent).astimezone().isoformat()
+        self.assertEqual(self.pipeline.plan(),[])
+        for step in STEPS:self.pipeline.state[step.key]['last_completed']='2020-01-01T10:00:00+00:00'
         self.assertEqual(self.pipeline.plan(),[s.key for s in STEPS])
         self.pipeline.database.unlink()
         self.pipeline.input_summary()
         self.assertFalse(self.pipeline.database.exists())
-        with self.assertRaises(RuntimeError):self.pipeline.preflight('radar')
+        with self.assertRaises(RuntimeError):self.pipeline.preflight('research')
         self.assertFalse(self.pipeline.database.exists())
+
+    def test_changed_monthly_ads_input_triggers_demand_and_dependents(self):
+        self.assertTrue(self.run_jobs(self.pipeline.plan()))
+        source=self.root/'inputs/google_adwords/google_adwords_20261029.csv'
+        put(source,'origin_country;original_keyword\nAU;flights Japan\n')
+        self.assertEqual(self.pipeline.plan(),['demand','scores','report'])
+
+    def test_collector_normal_entry_has_no_ads_api_branch(self):
+        source=(AUTOMATION/'intelligence/collect_travel_demand.py').read_text(encoding='utf-8')
+        tree=ast.parse(source)
+        main=next(node for node in tree.body if isinstance(node,ast.FunctionDef) and node.name=='main')
+        calls={node.func.id for node in ast.walk(main) if isinstance(node,ast.Call) and isinstance(node.func,ast.Name)}
+        self.assertNotIn('collect_google_ads',calls)
+        self.assertNotIn('--google-ads-customer-id',source)
 
     def test_two_launchers_cannot_run_concurrently(self):
         if os.name=='nt':self.skipTest('POSIX lock fixture; Windows uses msvcrt')
@@ -161,11 +187,25 @@ class PipelineFiles:
         self.pipeline.local.mkdir(parents=True,exist_ok=True)
         with (self.pipeline.local/'pipeline.lock').open('a+b') as lock:
             fcntl.flock(lock.fileno(),fcntl.LOCK_EX|fcntl.LOCK_NB)
-            self.assertFalse(self.run_jobs(['radar']))
-        self.assertTrue(self.run_jobs(['radar']))
+            self.assertFalse(self.run_jobs(['research']))
+        self.assertTrue(self.run_jobs(['research']))
 
 
 class PricingSafetyTest(unittest.TestCase):
+    def test_bi_pricing_requires_database_and_never_falls_back_to_current_excel(self):
+        from pricing_snapshot import load_pricing_snapshot
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp)
+            legacy=root/'outputs/manual_prices/current/manual_prices_current.xlsx'
+            put(legacy,'stale legacy workbook')
+            with self.assertRaisesRegex(FileNotFoundError,'Pricing database not found'):
+                load_pricing_snapshot(root,as_of='2026-10-30')
+            database=root/'outputs/promo_planner/promo_schedule.db'
+            database.parent.mkdir(parents=True,exist_ok=True)
+            with sqlite3.connect(database):pass
+            with self.assertRaisesRegex(ValueError,'no baseline'):
+                load_pricing_snapshot(root,as_of='2026-10-30')
+
     def test_advisory_options_do_not_annotate_or_double_build(self):
         from unittest.mock import patch
         from contextlib import ExitStack, redirect_stdout
@@ -175,9 +215,9 @@ class PricingSafetyTest(unittest.TestCase):
         import market_insights
         from pipeline_files import PipelineFiles
         with tempfile.TemporaryDirectory() as tmp, ExitStack() as stack:
-            root=Path(tmp);book=root/'book.xlsx';market=root/'market.csv'
+            root=Path(tmp);book=root/'outputs/promo_planner/promo_schedule.db';market=root/'market.csv'
             put(book,'unchanged synthetic workbook');put(market,'price\n10\n')
-            stack.enter_context(patch.object(recommendations,'read_pricing_workbook',return_value=pd.DataFrame()))
+            stack.enter_context(patch.object(recommendations,'load_pricing_snapshot',return_value=pd.DataFrame()))
             stack.enter_context(patch.object(recommendations,'_exclude_temporal_market_anomalies',return_value=(pd.DataFrame(),0)))
             stack.enter_context(patch.object(recommendations,'_load_promos',return_value={}))
             stack.enter_context(patch.object(recommendations,'_load_priority_countries',return_value=[]))

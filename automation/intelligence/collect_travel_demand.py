@@ -5,7 +5,7 @@ V1.2:
 - public holidays via Nager.Date
 - transparent seasonality proxy
 - official Google Trends international BigQuery dataset
-- Google Ads Keyword Planner historical metrics (optional)
+- Google Ads monthly metrics are imported by the pipeline from its consolidated CSV
 
 Important design:
 Google Trends raw observations are stored before interpretation. The collector
@@ -333,8 +333,8 @@ def refresh_holiday_calendars(db, origins, as_of, timeout, force=False, offline=
             if not force and holidays_cached(db, origin, year):
                 print(f"HOLIDAYS {origin}/{year}: cached calendar")
                 continue
-            if not force and fresh(db, "holidays-unavailable-v1", origin, str(year), 86400):
-                print(f"HOLIDAYS {origin}/{year}: source supplied no calendar; retry after 24h")
+            if not force and fresh(db, "holidays-unavailable-v1", origin, str(year), 7*86400):
+                print(f"HOLIDAYS {origin}/{year}: source supplied no calendar; retry after seven days")
                 continue
             try:
                 rows = fetch_public_holidays(origin, year, timeout)
@@ -354,7 +354,7 @@ def refresh_holiday_calendars(db, origins, as_of, timeout, force=False, offline=
                     db.execute("""DELETE FROM collector_refresh
                         WHERE source='holidays-v1' AND origin=? AND period=?""",
                         (origin, str(year)))
-                print(f"HOLIDAYS {origin}/{year}: {exc}; signal unavailable, retry after 24h")
+                print(f"HOLIDAYS {origin}/{year}: {exc}; signal unavailable, retry after seven days")
             except Exception as exc:
                 print(f"HOLIDAY ERR {origin}/{year}: {exc}; refresh not marked successful")
 
@@ -392,7 +392,7 @@ def store_holidays(db: sqlite3.Connection, country: str, rows: list[dict]) -> in
 
 
 def holidays_cached(db: sqlite3.Connection, country: str, year: int) -> bool:
-    return fresh(db, "holidays-v1", country, str(year), 30*86400)
+    return fresh(db, "holidays-v1", country, str(year), 7*86400)
 
 
 def holiday_score(
@@ -1274,19 +1274,7 @@ def main() -> int:
         help="Number of recent days of Trends history to collect",
     )
     parser.add_argument(
-        "--google-ads-customer-id",
-        help="Google Ads customer ID for Keyword Planner metrics",
-    )
-    parser.add_argument(
-        "--google-ads-config",
-        help="Path to local google-ads.yaml",
-    )
-    parser.add_argument(
         "--skip-google-trends",
-        action="store_true",
-    )
-    parser.add_argument(
-        "--skip-google-ads",
         action="store_true",
     )
 
@@ -1388,21 +1376,7 @@ def main() -> int:
                 "--google-trends-project PROJECT_ID to enable"
             )
 
-    if not args.skip_google_ads and not args.no_network:
-        if args.google_ads_customer_id:
-            ads_scores = collect_google_ads(
-                db,
-                as_of.isoformat(),
-                origins,
-                destinations,
-                args.google_ads_customer_id,
-                args.google_ads_config,
-            )
-        else:
-            print(
-                "GOOGLE ADS SKIP: pass "
-                "--google-ads-customer-id CUSTOMER_ID to enable"
-            )
+    print("GOOGLE ADS: API collection disabled; using validated monthly file imports")
 
     store_combined_momentum(
         db,
