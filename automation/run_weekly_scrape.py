@@ -394,6 +394,8 @@ def print_summary(title: str, results: list[JobResult]) -> None:
         print(
             f"  {result.name:<10} | {status_label:<7} | "
             f"attempt={result.attempt:<2} | exit={exit_info:<4} | "
+            f"rows={result.rows if result.rows is not None else '-':>5} | "
+            f"countries={result.countries if result.countries is not None else '-':>3} | "
             f"{format_duration(result.elapsed_s):>8} | {result.script}"
         )
         if result.quality:
@@ -593,6 +595,8 @@ def main(resume_successful_today: bool = False) -> int:
 
     print(f"\nRunning {COMBINE_SCRIPT}...")
     combine_result = run_script("combine", COMBINE_SCRIPT, 10 * 60)
+    if combine_result.status == "ok":
+        combine_result.rows, combine_result.countries = summarize_scrape_file(FILES.combined_latest)
     print_summary("COMBINE SUMMARY", [combine_result])
 
     overall_elapsed = time.monotonic() - overall_start

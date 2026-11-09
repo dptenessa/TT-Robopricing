@@ -90,8 +90,9 @@ def parse_money(text: str) -> Optional[float]:
 def extract_days_from_text(text: str) -> Optional[int]:
     if not text:
         return None
-    # Accept both singular and plural forms, e.g. "1 Day" and "7 Days".
-    m = re.search(r"\b(\d+)\s*Days?\b", text, flags=re.I)
+    # Orange uses standalone labels ("5 Days") and group headings
+    # ("7-day data plans").
+    m = re.search(r"\b(\d+)\s*-?\s*Days?\b", text, flags=re.I)
     return int(m.group(1)) if m else None
 
 
@@ -485,10 +486,26 @@ def extract_special_offer(card) -> str:
     try:
         badge = card.locator("p.bg-supporting-yellow")
         if badge.count() > 0:
-            return clean(badge.first.inner_text())
+            value = clean(badge.first.inner_text())
+            if value:
+                return value
     except Exception:
         pass
+
+    try:
+        text = clean(card.inner_text())
+    except Exception:
+        return ""
+
+    percent = re.search(r"\b(\d{1,2}\s*%\s*OFF)\b", text, flags=re.I)
+    if percent:
+        return clean(percent.group(1))
+    if re.search(r"\bBlack Friday\b", text, flags=re.I):
+        return "Black Friday"
+    if re.search(r"\bPromotion\b", text, flags=re.I):
+        return "Promotion"
     return ""
+
 
 
 def extract_offer_ponder(special_offer: str) -> str:
@@ -499,29 +516,32 @@ def extract_offer_ponder(special_offer: str) -> str:
 
 
 def extract_gb(card) -> str:
+    candidates = []
     try:
         h4 = card.locator("h4")
-        if h4.count() > 0:
-            txt = clean(h4.first.inner_text())
-
-            # Keep Unlimited as-is
-            if re.search(r"^unlimited$", txt, flags=re.I):
-                return "Unlimited"
-
-            # Remove GB if present and return just the number
-            m = re.search(r"([0-9]+(?:[.,][0-9]+)?)\s*GB\b", txt, flags=re.I)
-            if m:
-                return m.group(1).replace(",", ".")
-
-            # Fallback: if it's already just a number, keep it
-            m = re.search(r"^[0-9]+(?:[.,][0-9]+)?$", txt)
-            if m:
-                return txt.replace(",", ".")
-
-            return txt
+        for i in range(h4.count()):
+            candidates.append(clean(h4.nth(i).inner_text()))
     except Exception:
         pass
+    try:
+        # Current Orange cards render allowances in visible card text such as
+        # "20GB ..." without an h4 element.
+        candidates.append(clean(card.inner_text()))
+    except Exception:
+        pass
+
+    for txt in candidates:
+        if not txt:
+            continue
+        if re.search(r"\bUnlimited\b", txt, flags=re.I):
+            return "Unlimited"
+        m = re.search(r"\b([0-9]+(?:[.,][0-9]+)?)\s*GB\b", txt, flags=re.I)
+        if m:
+            return m.group(1).replace(",", ".")
+        if re.fullmatch(r"[0-9]+(?:[.,][0-9]+)?", txt):
+            return txt.replace(",", ".")
     return ""
+
 
 
 def extract_price(card) -> tuple[Optional[float], str]:
@@ -693,7 +713,8 @@ def extract_by_dom_order(page, plan_name: str) -> list[dict]:
                            rect.width > 0 && rect.height > 0;
                 };
 
-                const durationRe = /^(\d+)\s*Days?$/i;
+                // Orange also labels groups as "7-day data plans".
+                const durationRe = /\b(\d+)\s*-?\s*days?\b/i;
 
                 // Prefer a nearby semantic/container ancestor. Stop before
                 // broad layout roots so the scan cannot drift into header/footer.

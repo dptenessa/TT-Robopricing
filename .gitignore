@@ -61,5 +61,12 @@ automation/intelligence/google-ads.yaml
 automation/intelligence/.env*
 
 automation/intelligence/config.py
+
+# Keep the public destination-name mapping versioned; keep other local
+# travel-demand inputs ignored.
+!automation/intelligence/inputs/
+!automation/intelligence/inputs/travel_demand/
+automation/intelligence/inputs/travel_demand/*
+!automation/intelligence/inputs/travel_demand/destination_aliases.csv
 # Development-only private input copies
 local_data/

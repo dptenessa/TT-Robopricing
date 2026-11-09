@@ -118,12 +118,8 @@ def print_scrape_status(src_root: Path) -> bool:
             "Quality",
             "Rows",
             "Countries",
-            "PreviousRows",
-            "PreviousCountries",
             "Attempt",
             "Duration",
-            "Script",
-            "LogFile",
             "Note",
         ]
         if col in status_df.columns
