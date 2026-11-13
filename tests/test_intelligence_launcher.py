@@ -96,6 +96,18 @@ class PipelineFiles:
     def run_jobs(self,keys):
         return self.pipeline.execute(keys,lambda kind,line:self.messages.append((kind,line)))
 
+    def test_root_input_folders_and_selected_research_report(self):
+        root_demand=self.root/'inputs/travel_demand'
+        root_demand.mkdir()
+        (self.pipeline.intelligence/'inputs/travel_demand').mkdir(parents=True,exist_ok=True)
+        self.assertEqual(self.pipeline.travel_demand_dir,root_demand)
+        self.assertEqual(self.pipeline.travel_research_dir,self.root/'inputs/travel_research')
+        selected=self.root/'inputs/travel_research'/'weekly_travel_research_261108.json'
+        put(selected,json.dumps({'report_date':date.today().isoformat(),'items':[]}))
+        self.pipeline.save_research_report(selected)
+        self.assertEqual(self.pipeline.research_report(),selected)
+        self.assertEqual(Pipeline(self.root).research_report(),selected)
+
     def test_first_run_order_outputs_and_no_self_invalidation(self):
         before=self.pipeline.price_book.read_bytes()
         keys=self.pipeline.plan()

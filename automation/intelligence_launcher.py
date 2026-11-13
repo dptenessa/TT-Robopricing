@@ -51,6 +51,7 @@ class Launcher:
         ttk.Button(toolbar,text='Open Market Insights',command=self.open_report).pack(side='left',padx=(0,8))
         ttk.Button(toolbar,text='Open latest step log',command=self.open_log).pack(side='left',padx=(0,8))
         self.choose_sales=ttk.Button(toolbar,text='Choose sales CSV…',command=self.select_sales);self.choose_sales.pack(side='left')
+        self.choose_research=ttk.Button(toolbar,text='Choose research JSON…',command=self.select_research);self.choose_research.pack(side='left',padx=(8,0))
         self.open_after=tk.BooleanVar(value=True)
         ttk.Checkbutton(toolbar,text='Open report after build',variable=self.open_after).pack(side='right')
         self.progress=ttk.Progressbar(body,mode='indeterminate');self.progress.pack(fill='x',pady=(0,6))
@@ -63,6 +64,7 @@ class Launcher:
         self.log=tk.Text(log_frame,height=10,bg='#1d1d23',fg='#f3f3f3',font=('Consolas',9),wrap='word',state='disabled',relief='flat')
         scroll=ttk.Scrollbar(log_frame,command=self.log.yview);self.log.configure(yscrollcommand=scroll.set)
         scroll.pack(side='right',fill='y');self.log.pack(side='left',fill='both',expand=True)
+        self.select_research()
         self.refresh();self.root.after(100,self.poll)
 
     def refresh(self):
@@ -90,7 +92,7 @@ class Launcher:
             self.detail.set(str(self.pipeline.script(key))+(' · last attempt: '+entry.get('status','not tracked')))
 
     def busy(self,value):
-        for button in [self.run_needed,self.run_all,self.run_one,self.refresh_button,self.choose_sales]: button.configure(state='disabled' if value else 'normal')
+        for button in [self.run_needed,self.run_all,self.run_one,self.refresh_button,self.choose_sales,self.choose_research]: button.configure(state='disabled' if value else 'normal')
         self.stop_button.configure(state='normal' if value else 'disabled')
         if value:self.progress.start(12)
         else:self.progress.stop()
@@ -159,6 +161,19 @@ class Launcher:
     def select_sales(self):
         path=filedialog.askopenfilename(title='Select T-Travel sales master (read-only input)',initialdir=str(self.pipeline.sales.parent) if self.pipeline.sales.parent.exists() else str(self.pipeline.root),filetypes=[('CSV files','*.csv'),('All files','*.*')])
         if path:self.pipeline.save_settings(path);self.refresh()
+
+    def select_research(self):
+        current=self.pipeline.research_report()
+        path=filedialog.askopenfilename(
+            parent=self.root,
+            title='Select weekly travel research JSON',
+            initialdir=str(self.pipeline.travel_research_dir),
+            initialfile=current.name if current else '',
+            filetypes=[('Weekly travel research JSON','weekly_travel_research_*.json'),('JSON files','*.json')],
+        )
+        if path:
+            self.pipeline.save_research_report(path)
+            self.message.set('Research JSON selected: '+Path(path).name)
 
     def close(self):
         if self.thread and self.thread.is_alive():

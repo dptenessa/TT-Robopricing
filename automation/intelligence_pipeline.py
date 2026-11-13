@@ -177,8 +177,39 @@ class Pipeline:
         path = Path(value).expanduser() if value else default
         return path if path.is_absolute() else self.intelligence / path
 
+    @property
+    def travel_demand_dir(self):
+        candidates = (
+            self.root / 'inputs' / 'travel_demand',
+            self.intelligence / 'inputs' / 'travel_demand',
+        )
+        for candidate in candidates:
+            if candidate.exists():
+                return candidate
+        return candidates[0]
+
+    @property
+    def travel_research_dir(self):
+        candidates = (
+            self.root / 'inputs' / 'travel_research',
+            self.intelligence / 'inputs' / 'travel_research',
+        )
+        for candidate in candidates:
+            if candidate.exists():
+                return candidate
+        return candidates[0]
+
+    @property
+    def selected_research_report(self):
+        value = self.settings.get('research_file')
+        return Path(value).expanduser() if value else None
+
     def save_settings(self, sales_file):
         self.settings['sales_file'] = str(sales_file).strip()
+        atomic_json(self.settings_path, self.settings)
+
+    def save_research_report(self, research_file):
+        self.settings['research_file'] = str(research_file).strip()
         atomic_json(self.settings_path, self.settings)
 
     def script(self, key):
@@ -186,8 +217,11 @@ class Pipeline:
         return (self.intelligence if key in ('radar', 'research', 'demand', 'scores') else self.automation) / step.script
 
     def research_report(self):
-        """Return the newest dated weekly research JSON, if one is present."""
-        folder = self.root / 'inputs' / 'travel_research'
+        """Return the selected report or newest dated weekly research JSON."""
+        selected = self.selected_research_report
+        if selected and selected.is_file():
+            return selected
+        folder = self.travel_research_dir
         candidates = []
         for path in folder.glob('weekly_travel_research_*.json'):
             match = re.fullmatch(r'weekly_travel_research_(\d{6})\.json', path.name)
@@ -244,14 +278,14 @@ class Pipeline:
         files = [self.script(key), Path(__file__), self.intelligence/'route_policy.py']
         data = {}
         config_files = [self.intelligence/'config.py', self.automation/'config.py']
-        input_files = list((self.intelligence/'inputs/travel_demand').glob('*.csv'))
+        input_files = list(self.travel_demand_dir.glob('*.csv'))
         ads_files = list((self.root/'inputs/google_adwords').glob('google_adwords_*.csv'))
         if key == 'radar':
             files += [self.intelligence/'sources.json', self.intelligence/'destination_coverage.py', self.intelligence/'event_matching.py']
         if key == 'research':
             files += [self.intelligence/'destination_coverage.py', self.intelligence/'event_matching.py',
-                      self.intelligence/'inputs/travel_demand/destination_aliases.csv',
-                      self.research_report() or self.root/'inputs/travel_research/weekly_travel_research_YYMMDD.json']
+                      (self.travel_demand_dir/'destination_aliases.csv'),
+                      self.research_report() or (self.travel_research_dir/'weekly_travel_research_YYMMDD.json')]
         if key in ('demand','scores','report'):
             files += config_files + input_files
         if key == 'demand':
@@ -307,7 +341,7 @@ class Pipeline:
         if not spec or not spec.loader:
             return []
         policy=module_from_spec(spec);spec.loader.exec_module(policy)
-        folder=self.intelligence/'inputs/travel_demand'
+        folder=self.travel_demand_dir
         return [origin for origin in origins if policy.origin_allowed(origin,folder)]
 
     def outputs_exist(self, key):
@@ -385,8 +419,8 @@ class Pipeline:
             required += [report]
         if key=='demand':
             required += [self.root/'inputs/WS_PPG.csv']
-            required += [self.intelligence/'inputs/travel_demand'/f for f in ('origins.csv','destination_aliases.csv','origin_keyword_templates.csv','destination_seasonality.csv','origin_market_weights.csv')]
-        if key in ('scores','report'): required += [self.database,self.sales,self.intelligence/'inputs/travel_demand/origin_market_weights.csv']
+            required += [self.travel_demand_dir/f for f in ('origins.csv','destination_aliases.csv','origin_keyword_templates.csv','destination_seasonality.csv','origin_market_weights.csv')]
+        if key in ('scores','report'): required += [self.database,self.sales,self.travel_demand_dir/'origin_market_weights.csv']
         if key in ('pricing','report'): required += [self.pricing_database,self.market]
         if key=='report': required += [self.recommendations]
         missing=[str(x) for x in required if not x.exists()]
@@ -506,6 +540,7 @@ class Pipeline:
                 when=datetime.fromtimestamp(path.stat().st_mtime).strftime('%d %b %Y %H:%M')
                 lines.append(f'{label}: file modified {when}')
             else: lines.append(f'{label}: MISSING')
+        lines.append('Weekly travel research JSON: '+str(self.research_report() or 'MISSING'))
         for label,table,column in [('Demand observations','demand_observations','observed_date'),('Route scores','opportunity_scores','score_date')]:
             count,latest=self.table_summary(table,column)
             lines.append(f'{label}: {count if count is not None else "missing"} rows; latest observation {latest or "unavailable"}')
@@ -568,14 +603,14 @@ def worker(pipeline, key):
         module=importlib.import_module(Path(BY_KEY[key].script).stem)
         args=[str(p.script(key)),'--database',str(p.database)]
         if key=='research': args += ['--input',str(p.research_report())]
-        if key=='demand': args += ['--input-dir',str(p.intelligence/'inputs/travel_demand'),'--portfolio-file',str(p.root/'inputs/WS_PPG.csv')]
+        if key=='demand': args += ['--input-dir',str(p.travel_demand_dir),'--portfolio-file',str(p.root/'inputs/WS_PPG.csv')]
         if key=='demand':
             ads_dir=p.root/'inputs/google_adwords'
             if any(ads_dir.glob('google_adwords_*.csv')):
                 sys.path.insert(0,str(Path(__file__).resolve().parent/'intelligence'))
                 from import_monthly_google_ads import import_latest
                 mapping = p.root/'START_HERE/google_ads_keywords/keyword_destination_map.csv'
-                import_latest(p.database, p.intelligence/'inputs/travel_demand', ads_dir, mapping if mapping.is_file() else None)
+                import_latest(p.database, p.travel_demand_dir, ads_dir, mapping if mapping.is_file() else None)
         if key=='scores': module.SALES_FILE=str(p.sales)
         sys.argv=args
         return module.main() or 0
@@ -598,6 +633,7 @@ def main(argv=None):
     parser.add_argument('--worker',choices=BY_KEY)
     parser.add_argument('--cli',action='store_true')
     parser.add_argument('--full',action='store_true')
+    parser.add_argument('--force',action='store_true',help='Force a rerun even when the current inputs appear up to date.')
     parser.add_argument('--status',action='store_true')
     args=parser.parse_args(argv)
     pipeline=Pipeline(args.root)
@@ -606,8 +642,9 @@ def main(argv=None):
         for key,(state,why) in pipeline.statuses().items(): print(f'{BY_KEY[key].title}: {state} — {why}')
         print(pipeline.input_summary());return 0
     if args.cli:
-        plan=pipeline.plan('full' if args.full else 'needed')
-        if not plan: print('Everything is current for the recorded inputs.');return 0
+        plan=pipeline.plan('full' if args.full or args.force else 'needed')
+        if not plan and not args.force:
+            print('Everything is current for the recorded inputs.');return 0
         return 0 if pipeline.execute(plan) else 1
     from intelligence_launcher import launch
     launch(pipeline)

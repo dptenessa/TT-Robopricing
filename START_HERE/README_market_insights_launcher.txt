@@ -21,14 +21,18 @@ It runs scripts with the same Python interpreter as the launcher. Existing
 collector/pricing packages must already be installed in that interpreter.
 
 FIRST USE
-1. Check the Sales input shown in the window. Use 'Choose sales CSV' if needed.
+1. Select the weekly travel research JSON when prompted. The dialog opens in
+   inputs/travel_research; cancelling keeps the newest dated report selected.
+2. Check the Sales input shown in the window. Use 'Choose sales CSV' if needed.
    The CSV is read in its existing location; it is not copied into this project.
-2. Ensure your existing automation/intelligence/events.db, sources.json and
-   inputs/travel_demand files are still present. No blank database is created.
-3. Start your existing Ollama/Qwen service if you want AI story extraction.
-4. Click Run required steps. The first run records a baseline for freshness;
+3. Ensure your existing automation/intelligence/events.db, sources.json and
+   inputs/travel_demand files are still present. Root inputs/travel_demand is
+   preferred; legacy automation/intelligence/inputs/travel_demand remains
+   supported. No blank database is created.
+4. Start your existing Ollama/Qwen service if you want AI story extraction.
+5. Click Run required steps. The first run records a baseline for freshness;
    existing outputs are labelled Not tracked until run through this launcher.
-5. Market Insights opens after the report build, unless you untick that option.
+6. Market Insights opens after the report build, unless you untick that option.
 
 ORDER
 1. daily_event_radar.py: RSS stories, destination coverage and dated events.
@@ -47,6 +51,7 @@ leaving the current price book untouched. Standalone/editor behavior is retained
 BUTTONS
 Run required steps: refresh missing/outdated/changed steps and dependent outputs.
 Run all: run all five steps in order, using each collector's existing cache policy.
+  Use this to rerun scripts even when their inputs appear current.
 Run selected + prerequisites: force that step, first running outdated prerequisites.
   It does NOT automatically run downstream steps. Run required afterwards if needed.
 Stop after current step: let the running script finish, then stop the sequence.
@@ -71,7 +76,7 @@ Last clean success is a tracked process timestamp, not proof that all underlying
 business data is recent. Input modification times are labelled explicitly.
 
 LOCAL STATE / GITHUB
-Run records, selected sales path and full process logs are saved under:
+Run records, selected sales/research paths and full process logs are saved under:
     outputs/intelligence_launcher/
 Keep outputs/ ignored in Git, as in your current repository configuration.
 No credentials are stored in launcher settings. Existing Google authentication
