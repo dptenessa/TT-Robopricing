@@ -9,7 +9,7 @@ import unittest
 ROOT = Path(__file__).resolve().parents[1]
 INTEL = ROOT / "automation" / "intelligence"
 sys.path.insert(0, str(INTEL))
-from import_monthly_google_ads import import_latest, latest_file, validate_file
+from import_monthly_google_ads import import_latest, latest_file, normalize, validate_file
 
 FIELDS = ["origin_country", "original_keyword", "google_normalized_keyword", "extraction_date",
           "avg_volume_last_12_months", "year_month", "search_volume"]
@@ -24,7 +24,7 @@ class MonthlyAdsTest(unittest.TestCase):
         self.ads.mkdir(parents=True)
         self.inputs.mkdir(parents=True)
         (self.inputs / "destination_aliases.csv").write_text(
-            "destination_iso2,country_name,aliases\nJP,Japan,japan\nTR,Turkey,turkey\n"
+            "destination_iso2,country_name,aliases\nAF,Afghanistan,afghanistan\nJP,Japan,japan\nTR,Turkey,turkey\n"
             "CG,Congo,congo\nCD,Democratic Republic of the Congo,congo\n",
             encoding="utf-8")
         (self.inputs / "origin_market_weights.csv").write_text(
@@ -56,13 +56,36 @@ class MonthlyAdsTest(unittest.TestCase):
 
     def test_real_sample_format_and_latest_date_selection(self):
         sample = ROOT / "inputs" / "google_adwords" / "google_adwords_20261029.csv"
-        extraction, imported, warnings, _, source_origins = validate_file(sample, INTEL / "inputs" / "travel_demand")
+        extraction, imported, warnings, _, source_origins = validate_file(sample, ROOT / "inputs" / "travel_demand")
         self.assertEqual(extraction, "2026-10-29")
         self.assertTrue(imported)
         self.assertTrue(source_origins)
         self.write_delivery("2026-10-28", self.rows())
         latest = self.write_delivery("2026-10-30", self.rows())
         self.assertEqual(latest_file(self.ads), latest)
+
+    def test_distinct_arabic_keywords_keep_separate_annual_averages(self):
+        rows = self.rows("AE", "السفر إلى أرمينيا", "", "100")
+        rows += self.rows("AE", "السفر إلى جورجيا", "", "200")
+        source = self.write_delivery("2026-10-29", rows)
+
+        _, _, warnings, _, _ = validate_file(source, self.inputs)
+
+        self.assertNotEqual(normalize("السفر إلى أرمينيا"), "")
+        self.assertNotEqual(
+            normalize("السفر إلى أرمينيا"),
+            normalize("السفر إلى جورجيا"),
+        )
+        self.assertEqual(normalize("Córdoba"), normalize("Cordoba"))
+        self.assertFalse(any("Conflicting repeated annual average" in warning for warning in warnings))
+
+    def test_original_keyword_resolves_when_normalized_keyword_is_blank(self):
+        source = self.write_delivery("2026-10-29", self.rows("GB", "afghanistan flights"))
+
+        _, accepted, warnings, _, _ = validate_file(source, self.inputs)
+
+        self.assertEqual({row["destination"] for row in accepted}, {"AF"})
+        self.assertFalse(any("unmatched destination mapping" in warning for warning in warnings))
 
     def test_dynamic_origin_uk_mapping_repeated_average_missing_and_zero(self):
         rows = self.rows("UK") + self.rows("ZZ", "holiday Japan", "Japan", "50")

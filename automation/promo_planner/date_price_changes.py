@@ -320,7 +320,7 @@ def project_dataframe(
     projected = current_df.copy().reset_index(drop=True)
     passthrough = (
         "PromoCode", "PromoType", "PromoValue", "PromoLabel", "Price_EUR", "Price_USD",
-        "AllowBelowCost", "_PromoPlannerPromoStack", "_PromoPlannerPromoOwner",
+        "AllowBelowCost", "IsPartnerExportBlocked", "PartnerExportBlockReason", "_PromoPlannerPromoStack", "_PromoPlannerPromoOwner",
         "PromoNet_EUR", "PromoNet_USD", "_PromoPlannerPAUnderlying", "_PromoPlannerPAUnresolved", "_ManualPALinks",
         "_PromoPlannerOriginalPrice_EUR", "_PromoPlannerOriginalPrice_USD", "_PromoPlannerPriceOwner",
     )

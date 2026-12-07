@@ -22,6 +22,7 @@ class PriceCurveCanvas(QWidget):
     promoSelected = Signal(str)
     manualPromoSelected = Signal(str, bool)
     belowCostApprovalRequested = Signal(str)
+    partnerPublishToggleRequested = Signal(str)
     statusChanged = Signal(str)
 
     def __init__(self, parent=None):
@@ -64,12 +65,12 @@ class PriceCurveCanvas(QWidget):
         self.show_promo_markers = False
         self.show_prices = True
         self.setFocusPolicy(Qt.StrongFocus)
-        self.show_competitors = True
+        self.show_competitors = False
         self.title = ""
         self._data_ranges_cache = None
         self._provider_shape_map = {}
 
-    def set_data(self, competitors: list[dict[str, Any]], points: list[dict[str, Any]], promo_markers: list[dict[str, Any]], selected_row_id: str | None, title="") -> None:
+    def set_data(self, competitors: list[dict[str, Any]], points: list[dict[str, Any]], promo_markers: list[dict[str, Any]], selected_row_id: str | None, title="", *, preserve_scale: bool = False) -> None:
         self.competitors = competitors
         providers = sorted({str(c.get("provider", "")).strip() or "Market" for c in competitors})
         self._provider_shape_map = {
@@ -80,15 +81,15 @@ class PriceCurveCanvas(QWidget):
         self.promo_markers = promo_markers
         self.selected_row_id = selected_row_id
         self.title = title
-        self._data_ranges_cache = None
+        if not preserve_scale:
+            self._data_ranges_cache = None
         self.update()
     
     def set_curve_points(self, points, selected_row_id):
-        """Update live prices without rebuilding competitors or side panels."""
+        """Update live prices without rebuilding competitors or changing chart scale."""
         self.points = points
         self.selected_row_id = selected_row_id
         self.promo_markers = []
-        self._data_ranges_cache = None
         self.update()
 
     def _finish_price_drag(self):
@@ -154,35 +155,20 @@ class PriceCurveCanvas(QWidget):
         promo_code = self._nearest_promo_marker(event.position())
         if promo_code:
             self.setCursor(Qt.PointingHandCursor)
-            self.statusChanged.emit(f"Promo option: {promo_code}")
             return
 
         # Competitor hover before HT point hover.
         comp = self._nearest_competitor(event.position()) if self.show_competitors else None
         if comp is not None:
             self.setCursor(Qt.ArrowCursor)
-            msg = (
-                f'Operator: {comp["provider"]} | Plan: {display_plan_label(comp.get("plan", ""))} | '
-                f'Days: {comp.get("days", "")} | GB: {comp.get("gb", "")} | '
-                f'Price: {comp["y"]:.2f} | Promo: no'
-            )
-            self.statusChanged.emit(msg)
             return
 
         idx = self._nearest_point_index(event.position())
         if idx is not None:
             self.setCursor(Qt.ArrowCursor)
-            p = self.points[idx]
-            msg = (
-                f'Operator: HT | Plan: {display_plan_label(p["plan"])} | Days: {p["days"]} | '
-                f'GB: {p["gb"]} | Price: {p["y"]:.2f} | Promo: {p["promo"] or "no"} | '
-                f'Hold SHIFT + drag to edit'
-            )
-            self.statusChanged.emit(msg)
             return
 
         self.setCursor(Qt.ArrowCursor)
-        self.statusChanged.emit("")
 
     def mouseReleaseEvent(self, event):
 
@@ -217,6 +203,7 @@ class PriceCurveCanvas(QWidget):
     
     def reset_zoom(self):
         self.zoom_x_min = self.zoom_x_max = self.zoom_y_min = self.zoom_y_max = None
+        self._data_ranges_cache = None
         self.update()
 
     def _provider_shape(self, provider: str) -> str:
@@ -435,9 +422,6 @@ class PriceCurveCanvas(QWidget):
         self.zoom_x_min, self.zoom_x_max, self.zoom_y_min, self.zoom_y_max = new_x0, new_x1, new_y0, new_y1
         self.update()
 
-    def mouseDoubleClickEvent(self, event):
-        self.reset_zoom()
-
     def mousePressEvent(self, event):
         self.setFocus()
         if event.button() == Qt.MiddleButton:
@@ -477,6 +461,11 @@ class PriceCurveCanvas(QWidget):
             return
 
         if event.button() == Qt.LeftButton:
+            if event.modifiers() & Qt.ControlModifier and event.modifiers() & Qt.AltModifier:
+                idx = self._nearest_point_index(event.position())
+                if idx is not None:
+                    self.partnerPublishToggleRequested.emit(str(self.points[idx]["row_id"]))
+                return
             if event.modifiers() & Qt.AltModifier:
                 idx = self._nearest_point_index(event.position())
                 if idx is not None:
@@ -728,8 +717,13 @@ class PriceCurveCanvas(QWidget):
                     outline = QColor("#555555")
                 floor_state = self._floor_marker_state(point)
 
+                # Export-blocked points use a distinct marker, independent of floor status.
+                if point.get("partner_export_blocked"):
+                    painter.setPen(Qt.NoPen)
+                    painter.setBrush(QColor("#d32f2f"))
+                    painter.drawEllipse(pt, 4, 4)
                 # Approval changes the marker, while factual below-floor flags remain intact.
-                if floor_state == "approved_below":
+                elif floor_state == "approved_below":
                     painter.setPen(QPen(QColor("#198754"), 3))
                     painter.drawLine(QPointF(pt.x() - 5, pt.y()), QPointF(pt.x() - 1, pt.y() + 4))
                     painter.drawLine(QPointF(pt.x() - 1, pt.y() + 4), QPointF(pt.x() + 6, pt.y() - 5))

@@ -34,6 +34,21 @@ FIRST USE
    existing outputs are labelled Not tracked until run through this launcher.
 6. Market Insights opens after the report build, unless you untick that option.
 
+MARKETING PLAN
+The report includes a Marketing plan tab with the top ten route recommendations
+for each selected origin and each of the current/next three travel months.
+Choose Sales-led, Balanced or Risky to match the scenario selector in Next
+campaigns. The plan uses that scenario's month-specific priority scores,
+eligibility threshold and primary package recommendation. Origin markets are
+shown by country name and ISO code. Top rows show only the destination and any
+shared offer. In the aggregated bottom row, each bold destination is followed
+by one line per selected origin with the scenario's pack, duration, units sold
+and percentage difference to the competitor benchmark (N/A when unavailable).
+Enter one shared offer below those origin lines per destination and month; it
+appears on matching top rows. Offers can be exported as CSV or printed/saved as
+a compact landscape PDF with alternating origin bands. These edits do not
+change the price book or execute a promotion.
+
 ORDER
 1. daily_event_radar.py: RSS stories, destination coverage and dated events.
 2. collect_travel_demand.py: configured demand signals and holiday/season inputs.

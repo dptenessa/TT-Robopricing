@@ -14,7 +14,8 @@ try:
     from pricing_book import read_pricing_workbook, write_pricing_workbook
 except ImportError:
     from automation.pricing_book import read_pricing_workbook, write_pricing_workbook
-from config import UTILIZATION_OF_GB_IN_PRACTICE, VAT, HT_REV_SHARE
+import config as pricing_config
+from config import HT_REV_SHARE
 from costing import cost_per_gb_from_eur, ipg_fee
 try:
     from config import DEFAULT_EUR_TO_USD, EDITOR_DUAL_CURRENCY_DEFAULT
@@ -377,6 +378,10 @@ class EditorState:
     scope_to_row_ids: dict[str, list[str]] = field(default_factory=dict)
     sales_key_to_row_ids: dict[str, list[str]] = field(default_factory=dict)
     country_floor_points_by_key: dict[tuple[str, str, float], list[dict[str, Any]]] = field(default_factory=dict)
+    vat_adjustment_overrides: dict[str, float] = field(default_factory=dict)
+    vat_adjustment_share: float = 1.0
+    utilization_overrides: dict[str, float] = field(default_factory=dict)
+    utilization_rate: float = field(default_factory=lambda: float(pricing_config.UTILIZATION_OF_GB_IN_PRACTICE))
 
     working_prices: dict[str, float] = field(default_factory=dict)
     working_price_by_scope: dict[str, float] = field(default_factory=dict)
@@ -1156,6 +1161,7 @@ class EditorState:
                     ),
                     "is_new_entry": False,
                     "allow_below_cost": _boolish(row.get("AllowBelowCost", False)),
+                    "partner_export_blocked": _boolish(row.get("IsPartnerExportBlocked", False)),
                     "manual_pa_links": "" if pd.isna(row.get("_ManualPALinks", "")) else str(row.get("_ManualPALinks", "")),
                     "promo_pa_underlying": "" if pd.isna(row.get("_PromoPlannerPAUnderlying", "")) else str(row.get("_PromoPlannerPAUnderlying", "")),
                     "promo_pa_unresolved": _boolish(row.get("_PromoPlannerPAUnresolved", False)),
@@ -1615,6 +1621,8 @@ class EditorState:
         country_key: str,
         currency: str | None = None,
         price_override: float | None = None,
+        vat_multiplier: float | None = None,
+        utilization_rate: float | None = None,
     ) -> float:
         gb = point.get("gb") or 0.0
         price = price_override if price_override is not None else point.get("y") or point.get("working_y") or 0.0
@@ -1645,11 +1653,20 @@ class EditorState:
         currency = normalize_currency(currency or self.active_currency)
         ws_cost_per_gb = cost_per_gb_from_eur(ws_cost_per_gb_eur, currency, self.cost_eur_to_usd)
 
-        cost_gb = gb * UTILIZATION_OF_GB_IN_PRACTICE * ws_cost_per_gb
+        destination = str(point.get("iso", "")).strip().upper()
+        utilization = utilization_rate if utilization_rate is not None else self.utilization_overrides.get(destination, self.utilization_rate)
+        cost_gb = gb * utilization * ws_cost_per_gb
 
         fee = ipg_fee(price, currency=currency, eur_to_usd=self.cost_eur_to_usd)
 
-        return cost_gb + fee + HT_REV_SHARE * price/(1 + VAT)
+        floor = cost_gb + fee + HT_REV_SHARE * price/(1 + pricing_config.VAT)
+        return floor * (vat_multiplier if vat_multiplier is not None else 1.0)
+
+    def vat_multiplier_for_destination(self, destination: str) -> float:
+        """Use a destination adjustment override when present, otherwise the global share."""
+        code = str(destination).strip().upper()
+        adjustment = self.vat_adjustment_overrides.get(code, self.vat_adjustment_share)
+        return 1.0 + float(pricing_config.VAT) * max(0.0, min(1.0, float(adjustment)))
 
     def _floor_country_key_for_point(self, point: dict[str, Any]) -> str:
         covered_countries = str(point.get("pricing_unit_countries", "")).strip()
@@ -1681,6 +1698,7 @@ class EditorState:
         )
         candidates = self.country_floor_points_by_key.get(key, [])
         rows: list[dict[str, Any]] = []
+        region_code = str(point.get("iso", "")).strip().upper()
         for candidate in candidates:
             iso = str(candidate.get("iso", "")).strip().upper()
             if not iso or (members and iso not in members):
@@ -1697,6 +1715,12 @@ class EditorState:
                     self._floor_country_key_for_point(candidate),
                     currency=currency,
                     price_override=country_final,
+                    vat_multiplier=self.vat_multiplier_for_destination(
+                        region_code if region_code in self.vat_adjustment_overrides else iso
+                    ),
+                    utilization_rate=self.utilization_overrides.get(
+                        region_code, self.utilization_overrides.get(iso, self.utilization_rate)
+                    ),
                 )
             )
             rows.append({
@@ -1768,6 +1792,7 @@ class EditorState:
                     currency,
                     self._working_price_for_currency(point, currency),
                 ),
+                vat_multiplier=self.vat_multiplier_for_destination(str(point.get("iso", ""))),
             )
         )
 
@@ -1800,6 +1825,7 @@ class EditorState:
                     country_key,
                     currency=currency,
                     price_override=final_price,
+                    vat_multiplier=self.vat_multiplier_for_destination(str(point.get("iso", ""))),
                 )
             floors[currency] = float(floor)
             final_prices[currency] = float(final_price)
@@ -1847,21 +1873,14 @@ class EditorState:
                 keys.add(scope_key)
         return sorted(keys)
 
-    def _sales_old_and_new_prices_for_impact(self, sales_key: str) -> tuple[float, float] | None:
-        """Return old/new price for the exact Destination + Days + Package sales SKU."""
+    def _sales_new_price_for_impact(self, sales_key: str) -> float | None:
+        """Return the selected price for the exact Destination + Days + Package sales SKU."""
         row_ids = self.sales_key_to_row_ids.get(str(sales_key).strip(), [])
         for rid in row_ids:
             point = self.row_index.get(str(rid))
             if point is None:
                 continue
 
-            old_price = float(
-                point.get("base_prices", {}).get(
-                    self.active_currency,
-                    point.get("base_y", 0.0),
-                )
-                or 0.0
-            )
             new_price = float(
                 self.working_prices_by_currency.get(self.active_currency, {}).get(
                     str(rid),
@@ -1874,10 +1893,9 @@ class EditorState:
             if promo:
                 promo_type = str(promo.get("promo_type", ""))
                 promo_value = float(promo.get("promo_value", 0) or 0)
-                old_price = calculate_promo_price(old_price, promo_type, promo_value)
                 new_price = calculate_promo_price(new_price, promo_type, promo_value)
 
-            return float(old_price), float(new_price)
+            return float(new_price)
         return None
 
     def revenue_impact_for_scope(self, sales_key: str) -> float:
@@ -1886,13 +1904,18 @@ class EditorState:
         if not sales:
             return 0.0
 
-        prices = self._sales_old_and_new_prices_for_impact(sales_key)
-        if prices is None:
+        new_price = self._sales_new_price_for_impact(sales_key)
+        if new_price is None:
             return 0.0
 
-        old_price, new_price = prices
         units = float(sales.get("units", 0.0) or 0.0)
-        return (new_price - old_price) * units
+        if units <= 0:
+            return 0.0
+        old_revenue_by_currency = sales.get("old_revenue_by_currency", {}) or {}
+        old_revenue = old_revenue_by_currency.get(self.normalize_current_currency())
+        if old_revenue is None:
+            old_revenue = sales.get("old_revenue", 0.0)
+        return new_price * units - float(old_revenue or 0.0)
 
     def _selected_destination_sales_keys(self) -> list[str]:
         if not self.selected_country:
@@ -1989,10 +2012,12 @@ class EditorState:
                     self.working_prices_by_currency.setdefault(currency, {})[str(rid)] = float(price)
 
             allow_below_cost = _boolish(row.get("AllowBelowCost", False))
+            partner_export_blocked = _boolish(row.get("IsPartnerExportBlocked", False))
             for rid in self.scope_to_row_ids.get(scope_key, []):
                 q = self.row_index.get(str(rid))
                 if q is not None:
                     q["allow_below_cost"] = allow_below_cost
+                    q["partner_export_blocked"] = partner_export_blocked
 
             promo_code = str(row.get("PromoCode", "")).strip()
             if promo_code:
@@ -2236,6 +2261,32 @@ class EditorState:
             arch = 4.0 * t * (1.0 - t)  # 0 at ends, 1 at middle
             # preserve sign of drag and apply smoothly across entire curve
             self.set_scope_price(p["row_id"], float(p["working_y"]) + delta * arch)
+
+    def align_curve_line(self, center_index: int, new_price: float) -> None:
+        """Align plan points to the day 1–30 line, preserving its endpoints."""
+        points = self.current_points()
+        if not points or not 0 <= center_index < len(points):
+            return
+        center = points[center_index]
+        same = self._same_plan_points(center["row_id"])
+        same.sort(key=lambda point: float(point["x"]))
+        endpoints = {float(p["x"]): float(p["working_y"]) for p in same}
+        if not endpoints:
+            return
+        min_day, max_day = min(endpoints), max(endpoints)
+        first = endpoints.get(1.0, endpoints[min_day])
+        last = endpoints.get(30.0, endpoints[max_day])
+        slope_span = 29.0 if 1.0 in endpoints and 30.0 in endpoints else max_day - min_day
+        if slope_span <= 0:
+            self.set_scope_price(center["row_id"], new_price)
+            return
+        origin = 1.0 if 1.0 in endpoints and 30.0 in endpoints else min_day
+        anchor_value = first + (float(center["x"]) - origin) * (last - first) / slope_span
+        shift = float(new_price) - anchor_value
+        for point in same:
+            day = float(point["x"])
+            value = first + (day - origin) * (last - first) / slope_span + shift
+            self.set_scope_price(point["row_id"], max(0.0, value))
 
     def shift_curve_absolute(self, center_index: int, delta_amount: float) -> None:
         points = self.current_points()
@@ -2977,6 +3028,7 @@ class EditorState:
                 "USD_IsBelowCostFloor": bool(below_by_currency.get("USD", False)),
                 "EUR_IsBelowCostFloor": bool(below_by_currency.get("EUR", False)),
                 "AllowBelowCost": allow_below_cost,
+                "IsPartnerExportBlocked": bool(point.get("partner_export_blocked", False)),
                 "_PromoPlannerPromoStack": point.get("promo_planner_stack", ""),
                 "_PromoPlannerPromoOwner": point.get("promo_planner_owner", ""),
                 "_PromoPlannerOriginalPrice_EUR": point.get("promo_planner_original_price_eur", ""),

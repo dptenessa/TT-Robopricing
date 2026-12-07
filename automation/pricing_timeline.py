@@ -26,6 +26,7 @@ EDITABLE_FIELDS = (
     "PromoValue",
     "PromoLabel",
     "AllowBelowCost",
+    "IsPartnerExportBlocked",
     "_PromoPlannerPromoStack",
     "_PromoPlannerPromoOwner",
     "_PromoPlannerOriginalPrice_EUR",
@@ -54,6 +55,11 @@ CREATE TABLE IF NOT EXISTS pricing_baseline_rows (
   row_json TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_pricing_baseline_order ON pricing_baseline_rows(row_order);
+CREATE TABLE IF NOT EXISTS pricing_catalogue_additions (
+  row_key TEXT PRIMARY KEY,
+  effective_from TEXT NOT NULL,
+  FOREIGN KEY(row_key) REFERENCES pricing_baseline_rows(row_key)
+);
 CREATE TABLE IF NOT EXISTS pricing_change_sets (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   effective_from TEXT NOT NULL,
@@ -279,6 +285,31 @@ class PricingTimeline:
         with self._connect() as con:
             return con.execute("SELECT 1 FROM pricing_baseline_rows WHERE row_key=?", (row_key,)).fetchone() is not None
 
+    def append_future_catalogue_rows(self, frame: pd.DataFrame, effective_from: str) -> int:
+        """Append new SKUs without changing the existing catalogue or prior dates."""
+        date.fromisoformat(effective_from)
+        records = _row_records(frame)
+        if not records:
+            return 0
+        with self._connect() as con:
+            con.execute("BEGIN IMMEDIATE")
+            existing = {row[0] for row in con.execute("SELECT row_key FROM pricing_baseline_rows")}
+            additions = [record for record in records if record[0] not in existing]
+            next_order = int(con.execute("SELECT COALESCE(MAX(row_order),-1)+1 FROM pricing_baseline_rows").fetchone()[0])
+            con.executemany(
+                "INSERT INTO pricing_baseline_rows(row_key,row_order,identity_json,row_json) VALUES(?,?,?,?)",
+                [(key, next_order+i, identity, json.dumps(row, ensure_ascii=False, separators=(",", ":")))
+                 for i, (key, identity, row) in enumerate(additions)],
+            )
+            con.executemany(
+                "INSERT INTO pricing_catalogue_additions(row_key,effective_from) VALUES(?,?)",
+                [(key, effective_from) for key, _identity, _row in additions],
+            )
+            if additions:
+                con.execute("UPDATE pricing_baseline_meta SET row_count=row_count+? WHERE id=1", (len(additions),))
+            con.commit()
+        return len(additions)
+
     @staticmethod
     def diff_summary(before: pd.DataFrame, after: pd.DataFrame) -> tuple[int, int]:
         """Return changed field and row counts, rejecting catalogue changes."""
@@ -375,6 +406,12 @@ class PricingTimeline:
             baseline = con.execute("SELECT row_key,row_order,row_json FROM pricing_baseline_rows ORDER BY row_order").fetchall()
             if not baseline:
                 return pd.DataFrame()
+            future_rows = {
+                row["row_key"] for row in con.execute(
+                    "SELECT row_key FROM pricing_catalogue_additions WHERE effective_from>?", (as_of,)
+                )
+            }
+            baseline = [row for row in baseline if row["row_key"] not in future_rows]
             sets = con.execute(
                 """SELECT id,effective_from,expires_at,layer,priority,metadata_json FROM pricing_change_sets
                 WHERE undone_at='' AND effective_from<=?

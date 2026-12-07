@@ -1,3 +1,4 @@
+# according to the 118n iso lib
 schema_version: 2
 metadata:
   purpose: Single commercial destination catalogue for T-Travel
@@ -1494,9 +1495,7 @@ destinations:
   HR:
     type: country
     coverage:
-    - AT
     - HR
-    - SI
     partner_class: MEDIUM_REGION
     amdocs_code: "Croatia"
     translations:
@@ -2158,6 +2157,13 @@ destinations:
     amdocs_code: "Libya"
     translations:
       en: Libya
+      hr: Libija
+      de: Libyen
+      fr: Libye
+      ja: リビア
+      it: Libia
+      es: Libia
+      pt: Líbia
       pl: "Libia"
       cs: "Libye"
       hu: "Líbia"
@@ -2756,6 +2762,13 @@ destinations:
     amdocs_code: "French Polynesia"
     translations:
       en: French Polynesia
+      hr: Francuska Polinezija
+      de: Französisch-Polynesien
+      fr: Polynésie française
+      ja: フランス領ポリネシア
+      it: Polinesia francese
+      es: Polinesia Francesa
+      pt: Polinésia Francesa
       pl: "Polinezja Francuska"
       cs: "Francouzská Polynésie"
       hu: "Francia Polinézia"
@@ -3474,14 +3487,14 @@ destinations:
     coverage:
     - TW
     partner_class: COUNTRY
-    amdocs_code: "Taiwan, Province of China"
+    amdocs_code: "Taiwan"
     translations:
-      en: Taiwan, Province of China
+      en: Taiwan
       hr: Tajvan
       de: Taiwan
       fr: Taïwan
       ja: 台湾
-      it: Repubblica di Cina
+      it: Taiwan
       es: Taiwán
       pt: Taiwan
       pl: "Tajwan"
@@ -3757,6 +3770,13 @@ destinations:
     amdocs_code: "Palau"
     translations:
       en: Palau
+      hr: Palau
+      de: Palau
+      fr: Palaos
+      ja: パラオ
+      it: Palau
+      es: Palaos
+      pt: Palau
       pl: "Palau"
       cs: "Palau"
       hu: "Palau"

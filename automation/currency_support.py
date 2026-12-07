@@ -8,6 +8,7 @@ import pandas as pd
 
 
 CURRENCIES = ("USD", "EUR")
+PARTNER_CURRENCIES = ("GBP",)
 DEFAULT_CURRENCY = "USD"
 LINKED_USD_MODE = "linked_usd"
 DUAL_CURRENCY_MODE = "dual"
@@ -20,6 +21,8 @@ def normalize_currency(value: Any, default: str = DEFAULT_CURRENCY) -> str:
         return "USD"
     if currency in {"EUR", "EURO", "€"}:
         return "EUR"
+    if currency in {"GBP", "POUND", "POUNDS"}:
+        return "GBP"
     return default
 
 

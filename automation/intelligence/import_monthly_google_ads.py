@@ -24,9 +24,16 @@ REQUIRED = {
 
 
 def normalize(value: object) -> str:
-    text = unicodedata.normalize("NFKD", str(value or ""))
-    text = text.encode("ascii", "ignore").decode("ascii").casefold()
-    return re.sub(r"[^a-z0-9]+", " ", text).strip()
+    text = unicodedata.normalize("NFKD", str(value or "")).casefold()
+    characters = []
+    for character in text:
+        if character.isalnum():
+            characters.append(character)
+        elif unicodedata.category(character).startswith("M"):
+            continue
+        else:
+            characters.append(" ")
+    return " ".join("".join(characters).split())
 
 
 def country(value: object) -> str:
@@ -105,15 +112,16 @@ def keyword_map(path: Path | None):
 
 
 def resolve_destination(keyword, origin, aliases, explicit, original=None):
-    text = normalize(keyword)
-    for candidate in (text, normalize(original)):
+    candidates = list(dict.fromkeys(
+        candidate for candidate in (normalize(keyword), normalize(original)) if candidate
+    ))
+    for candidate in candidates:
         pair = origin, candidate
-        if candidate and pair in explicit:
+        if pair in explicit:
             mapped = explicit[pair]
             return (mapped, "") if mapped else (None, "ambiguous explicit mapping")
-    padded = f" {text} "
     matches = [(dest, alias) for dest, values in aliases.items() for alias in values
-               if alias and f" {alias} " in padded]
+               if alias and any(f" {alias} " in f" {candidate} " for candidate in candidates)]
     if not matches:
         return None, "unmatched"
     longest = max(len(alias) for _, alias in matches)

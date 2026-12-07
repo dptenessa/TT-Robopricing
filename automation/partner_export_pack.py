@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import ast
+import io
 import json
 from dataclasses import dataclass
 from datetime import datetime
@@ -1275,6 +1276,76 @@ def _partner_list_price_value(row: pd.Series) -> str:
     return _partner_number_text(list_price)
 
 
+def _round_partner_currency_price(value: object) -> str:
+    """Round converted GBP prices upward to the next amount ending in .00 or .05."""
+    number = pd.to_numeric(value, errors="coerce")
+    if pd.isna(number):
+        return ""
+    import math
+    cents = int(math.ceil(float(number) * 100 - 1e-9))
+    rounded_cents = ((cents + 4) // 5) * 5
+    return f"{rounded_cents / 100:.2f}"
+
+
+def _gbp_partner_output(usd_output: pd.DataFrame, gbp_per_usd: float) -> pd.DataFrame:
+    out = usd_output.copy()
+    for column in ("price", "ListPrice"):
+        raw = pd.to_numeric(out[column], errors="coerce")
+        out[column] = raw.map(lambda value: _round_partner_currency_price(value * gbp_per_usd))
+    return out
+
+
+def build_currency_refresh_pack(
+    source_zip: str | Path,
+    zip_path: str | Path,
+    exchange_rates: dict[str, float],
+) -> Path:
+    """Copy the last published pack and refresh only exchange-rate currencies.
+
+    Existing USD/EUR files, destination data, and any other pack artifacts are
+    copied byte-for-byte. Managed-currency files are recalculated from USD
+    prices. This path deliberately bypasses pricing and eligibility validation.
+    """
+    source_zip, zip_path = Path(source_zip), Path(zip_path)
+    if not source_zip.is_file():
+        raise FileNotFoundError(f"Published partner pack not found: {source_zip}")
+    rates = {str(code).strip().upper(): float(rate) for code, rate in exchange_rates.items()}
+    if not rates or any(rate <= 0 for rate in rates.values()):
+        raise ValueError("Enter a positive Use rate for each managed currency before creating a refresh pack.")
+
+    with ZipFile(source_zip, "r") as source:
+        members = {info.filename: source.read(info.filename) for info in source.infolist() if not info.is_dir()}
+    usd_members = {
+        name: payload for name, payload in members.items()
+        if Path(name).name.startswith("TT_prices_USD_") and Path(name).suffix.lower() == ".csv"
+    }
+    if not usd_members:
+        raise ValueError("The latest published pack has no USD package price tables.")
+
+    for currency, gbp_per_usd in rates.items():
+        if currency in {"USD", "EUR"}:
+            raise ValueError(f"{currency} is a base price currency and cannot be refreshed as an exchange-rate currency.")
+        for usd_name, payload in usd_members.items():
+            package_suffix = Path(usd_name).name[len("TT_prices_USD_"):]
+            currency_name = f"TT_prices_{currency}_{package_suffix}"
+            usd_frame = pd.read_csv(io.BytesIO(payload))
+            converted = _gbp_partner_output(usd_frame, gbp_per_usd)
+            members[currency_name] = converted.to_csv(index=False).encode("utf-8")
+
+    # Currency refresh leaves USD/EUR untouched, so the standard price-change
+    # report is reset to an empty USD/EUR diff. FX-derived currencies are
+    # intentionally excluded because their prices change with the applied rate.
+    members["TT_price_changes.csv"] = pd.DataFrame(
+        columns=list(PARTNER_DIFF_OUTPUT_COLUMNS)
+    ).to_csv(index=False).encode("utf-8")
+
+    zip_path.parent.mkdir(parents=True, exist_ok=True)
+    with ZipFile(zip_path, "w", compression=ZIP_DEFLATED) as output:
+        for name, payload in members.items():
+            output.writestr(name, payload)
+    return zip_path
+
+
 
 def _partner_price_output_columns(
     df: pd.DataFrame,
@@ -1362,10 +1433,8 @@ def _partner_diff_table(
                 _diff_compare_value(prev_row.get("FinalPriceAfterPromo", ""))
                 != _diff_compare_value(curr_row.get("FinalPriceAfterPromo", ""))
             )
-
             if not final_price_changed:
                 continue
-
             change_type = "Changed"
             changed_fields = ["FinalPriceAfterPromo"]
 
@@ -1423,6 +1492,7 @@ def build_partner_price_pack(
     ppg_csv: str | Path | None = None,
     translations_xlsx: str | Path | None = None,
     allow_below_cost_keys: Iterable[str] | None = None,
+    partner_exchange_rates: dict[str, float] | None = None,
 ) -> PartnerPackResult:
     local_export_dir = Path(local_export_dir)
     zip_path = Path(zip_path)
@@ -1460,9 +1530,12 @@ def build_partner_price_pack(
     all_destination_specs = destination_specs(regions_yaml)
     configured_offer_ids = partner_offer_ids(regions_yaml)
     managed_regions = _managed_region_codes(region_catalog)
-    current_price_book = local_export_dir / "manual_prices_current.xlsx"
+    # Prefer the staged CSV when both formats exist. Pricing Editor writes
+    # formula-backed XLSX workbooks whose cached formula results may be blank
+    # until Excel recalculates; the CSV contains the editor's computed values.
+    current_price_book = local_export_dir / "manual_prices_current.csv"
     if not current_price_book.exists():
-        current_price_book = local_export_dir / "manual_prices_current.csv"
+        current_price_book = local_export_dir / "manual_prices_current.xlsx"
     current_frame = read_pricing_workbook(current_price_book) if current_price_book.suffix.lower() == ".xlsx" else pd.read_csv(current_price_book)
     pa_pending = current_frame.get("_PromoPlannerPAUnresolved", pd.Series(False, index=current_frame.index))
     if pa_pending.astype(str).str.lower().isin({"true", "1", "1.0"}).any():
@@ -1479,6 +1552,10 @@ def build_partner_price_pack(
     results: list[PartnerPackFile] = []
     diff_results: list[PartnerPackDiffFile] = []
     normalized_currencies = [normalize_currency(currency) for currency in currencies]
+    partner_exchange_rates = {normalize_currency(k): float(v) for k, v in (partner_exchange_rates or {}).items()}
+    for currency, rate in partner_exchange_rates.items():
+        if currency not in {"USD", "EUR", "GBP"} or rate <= 0:
+            raise ValueError(f"Invalid partner exchange rate for {currency}: {rate}")
 
     allowed_below_cost_keys = {
         str(key).strip().upper()
@@ -1590,6 +1667,16 @@ def build_partner_price_pack(
                 if destination
             )
 
+    # GBP is an additional partner view derived from the authoritative USD
+    # pack. The rate is expressed as GBP per USD, so USD prices multiply by it.
+    if "GBP" in partner_exchange_rates and "USD" in normalized_currencies:
+        gbp_rate = partner_exchange_rates["GBP"]
+        for pack_name, _source_plans in PARTNER_PLAN_PACKS:
+            prepared_price_outputs[("GBP", pack_name)] = _gbp_partner_output(
+                prepared_price_outputs[("USD", pack_name)], gbp_rate
+            )
+            prepared_removed_counts[("GBP", pack_name)] = prepared_removed_counts[("USD", pack_name)]
+
     # Build JSON from exactly the same priced scope, then validate equality.
     destination_table = _updated_destination_table(
         destination_table_json,
@@ -1668,6 +1755,16 @@ def build_partner_price_pack(
                         ],
                     )
                 )
+
+        if "GBP" in partner_exchange_rates and "USD" in normalized_currencies:
+            for pack_name, _source_plans in PARTNER_PLAN_PACKS:
+                out = prepared_price_outputs[("GBP", pack_name)]
+                member_name = f"TT_prices_GBP_{pack_name}.csv"
+                zip_file.writestr(member_name, out.to_csv(index=False))
+                results.append(PartnerPackFile(
+                    currency="GBP", pack=pack_name, member_name=member_name,
+                    rows_written=len(out), rows_removed_below_cost=prepared_removed_counts[("GBP", pack_name)],
+                ))
 
         if compare_timestamp:
             # One currency-neutral partner change file contains the EUR and USD

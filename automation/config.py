@@ -39,7 +39,7 @@ USE_LOG_PRICE = True
 # Configuration for pricing model
 # ---------------------------------
 
-UTILIZATION_OF_GB_IN_PRACTICE = 0.8
+UTILIZATION_OF_GB_IN_PRACTICE = 0.5
 K = 1.28
 DAYS_RANGE = np.arange(1, 31)
 

@@ -66,7 +66,7 @@ MAX_CURRENT_AGE_DAYS = 14   # old observations are not "latest" market movement
 HISTORICAL_BASELINE_DAYS = 56
 HISTORICAL_MIN_OBSERVATIONS = 3
 TREND_WINDOWS = (("latest", "Latest snapshot", None), ("28", "4 weeks", 28), ("56", "8 weeks", 56), ("84", "12 weeks", 84))
-DASHBOARD_VERSION = "history-charts-v39-database-pricing-only"
+DASHBOARD_VERSION = "history-charts-v46-balanced-route-mix"
 SALES_LOOKBACK_DAYS = 60
 INTELLIGENCE_DATABASE = Path(
     os.environ.get(
@@ -579,20 +579,19 @@ def _weekly_research_highlights_html(database_path, as_of=None, country_names=No
 # Campaign policy: editable planning thresholds, not learned demand forecasts.
 CAMPAIGN_MAX_COUNT = 20
 CAMPAIGN_MIN_SALES_UNITS = 5
-CAMPAIGN_MIN_ADS_BASELINE = 40.0
 CAMPAIGN_MIN_PRIORITY = 35.0
 CAMPAIGN_MAX_SOURCE_AGE_DAYS = 14
 CAMPAIGN_FLOOR_BUFFER = 0.10
 CAMPAIGN_MAX_DISCOUNT = 0.30
 CAMPAIGN_TARGET_GAP = 0.05
-CAMPAIGN_EEA_FACTOR = 0.75
-CAMPAIGN_EEA = set('AT BE BG HR CY CZ DK EE FI FR DE GR HU IE IT LV LT LU MT NL PL PT RO SK SI ES SE IS LI NO'.split())
+CAMPAIGN_LOW_ROUTE_SALES_UNITS = 10
+CAMPAIGN_STRONG_PRICE_ADVANTAGE_PCT = 0.15
 
 
 # Each profile sums to 100%; commercial safety gates never change with risk.
 CAMPAIGN_PROFILE_WEIGHTS = {
-    'conservative': {'sales':45, 'ads':10, 'trends':5, 'context':10, 'competitive':20, 'movement':5, 'room':5},
-    'balanced': {'sales':30, 'ads':20, 'trends':10, 'context':10, 'competitive':20, 'movement':5, 'room':5},
+    'conservative': {'sales':100, 'ads':0, 'trends':0, 'context':0, 'competitive':0, 'movement':0, 'room':0},
+    'balanced': {'sales':60, 'ads':10, 'trends':10, 'context':10, 'competitive':5, 'movement':5, 'room':0},
     'exploratory': {'sales':15, 'ads':30, 'trends':20, 'context':5, 'competitive':20, 'movement':5, 'room':5},
 }
 
@@ -601,6 +600,105 @@ def _campaign_profile_scores(signals, sim_factor=1.0):
     return {name: round(sum(weight * max(0, min(100, _campaign_number(signals.get(key)) or 0)) / 100
                             for key, weight in weights.items()) * sim_factor, 1)
             for name, weights in CAMPAIGN_PROFILE_WEIGHTS.items()}
+
+
+def _campaign_product_choices(options, route_skus, destination_skus, route_units, sales_fresh):
+    """Choose the sales-led product independently from its price eligibility."""
+    if not options:
+        return {}
+
+    def candidate(option):
+        choice = dict(option)
+        route_units_for_sku = route_skus.get((choice['Plan'], choice['Days']), 0) if sales_fresh else 0
+        destination_units_for_sku = destination_skus.get((choice['Plan'], choice['Days']), 0) if sales_fresh else 0
+        choice.update({
+            'SkuSalesUnits': route_units_for_sku,
+            'DestinationSkuUnits': destination_units_for_sku,
+            'PriceEligible': bool(option.get('PriceEligible', option.get('ProposedPrice') is not None)),
+            'ProductSalesBasis': ('route SKU' if route_units_for_sku else
+                                  'destination SKU' if destination_units_for_sku else
+                                  'price-led hypothesis'),
+        })
+        return choice
+
+    candidates = [candidate(option) for option in options]
+    route_sold = [x for x in candidates if x['SkuSalesUnits'] > 0]
+    destination_sold = [x for x in candidates if x['DestinationSkuUnits'] > 0]
+    price_safe = [x for x in candidates if x['PriceEligible']]
+
+    def sales_tiebreak(x):
+        return (x['SkuSalesUnits'], x['DestinationSkuUnits'],
+                -(_campaign_number(x.get('GapPct')) or 0),
+                int(x['Days'] in (7, 10, 15)), -x['Days'])
+
+    if route_sold:
+        sales_primary = max(route_sold, key=sales_tiebreak)
+        sales_primary['ProductSelectionNote'] = (
+            f"Selected as the highest-selling anchored package on this origin–destination route: "
+            f"{sales_primary['SkuSalesUnits']:g} units in the last 60 days.")
+    elif destination_sold:
+        sales_primary = max(destination_sold, key=lambda x: (
+            x['DestinationSkuUnits'], -(_campaign_number(x.get('GapPct')) or 0),
+            int(x['Days'] in (7, 10, 15)), -x['Days']))
+        sales_primary['ProductSelectionNote'] = (
+            f"No route-level package sales were matched. Selected the destination's highest-selling "
+            f"anchored package across origins: {sales_primary['DestinationSkuUnits']:g} units in the last 60 days.")
+    else:
+        fallback_candidates = price_safe or candidates
+        sales_primary = min(fallback_candidates, key=lambda x: (
+            _campaign_number(x.get('GapPct')) if _campaign_number(x.get('GapPct')) is not None else math.inf,
+            -(_campaign_number(x.get('CompetitiveScore')) or 0),
+            -int(x['Days'] in (7, 10, 15)), x['Days']))
+        sales_primary['ProductSelectionNote'] = (
+            "No route or destination package sales were matched. Selected the package with the "
+            "strongest available current price position; price safety is evaluated separately.")
+
+    competitive_alternatives = [
+        x for x in price_safe
+        if x['ProductCandidate'] != sales_primary['ProductCandidate']
+        and _campaign_number(x.get('GapPct')) is not None
+        and x['GapPct'] <= -CAMPAIGN_STRONG_PRICE_ADVANTAGE_PCT
+    ]
+    competitive_alternative = min(competitive_alternatives, key=lambda x: (
+        x['GapPct'], -x['SkuSalesUnits'], -x['DestinationSkuUnits'], x['Days'])) if competitive_alternatives else None
+    if competitive_alternative:
+        competitive_alternative['ProductSelectionNote'] = (
+            f"Competitive alternative: its current price is {-competitive_alternative['GapPct']:.1%} "
+            "below the trusted benchmark for this duration.")
+    secondary = competitive_alternative
+    secondary_basis = 'competitive'
+    if secondary is None and not sales_primary['PriceEligible'] and price_safe:
+        safe_alternatives = [
+            x for x in price_safe
+            if x['ProductCandidate'] != sales_primary['ProductCandidate']
+        ]
+        if safe_alternatives:
+            secondary = max(safe_alternatives, key=sales_tiebreak)
+            secondary['ProductSelectionNote'] = (
+                "Price-safe alternative; the sales-led primary cannot be priced safely under "
+                "the current benchmark and cost-floor rules.")
+            secondary_basis = 'price_safe'
+
+    low_sales_exception = bool(
+        sales_fresh and route_units < CAMPAIGN_LOW_ROUTE_SALES_UNITS and competitive_alternative
+    )
+    risk_primary = competitive_alternative if low_sales_exception else sales_primary
+    risk_secondary = sales_primary if low_sales_exception else secondary
+    risk_secondary_basis = 'sales_led' if low_sales_exception else secondary_basis
+    if low_sales_exception:
+        risk_primary = dict(risk_primary)
+        risk_primary['ProductSelectionNote'] = (
+            f"Higher-risk choice: promoted because route sales are low ({route_units:g} units in 60 days) "
+            f"and its current price is {-risk_primary['GapPct']:.1%} below the trusted benchmark.")
+
+    return {
+        'conservative': {'primary': sales_primary, 'secondary': secondary,
+                         'secondary_basis': secondary_basis},
+        'balanced': {'primary': sales_primary, 'secondary': secondary,
+                     'secondary_basis': secondary_basis},
+        'exploratory': {'primary': risk_primary, 'secondary': risk_secondary,
+                        'secondary_basis': risk_secondary_basis},
+    }
 
 
 def _campaign_timing(details, as_of):
@@ -881,7 +979,7 @@ def _campaign_inputs():
 def _campaign_product_matrix(competitiveness, recommendations, market,
         competitiveness_trends=None, sales_path=None, intelligence_routes=None,
         competitor_changes=None, as_of=None, defer_priority=False):
-    """One feasible SKU per eligible route; the UI ranks the full pool per profile."""
+    """Build sales-led product candidates and independently mark safe-to-price options."""
     as_of = as_of or datetime.now().date()
     if sales_path is None:
         sales_path = os.environ.get('TT_INTELLIGENCE_SALES_FILE')
@@ -909,7 +1007,6 @@ def _campaign_product_matrix(competitiveness, recommendations, market,
         for row in competitiveness.to_dict('records'):
             names.setdefault(_text(row.get('ISO')), _text(row.get('Country')))
     route_keys = set(intel) | (set(sales['routes']) if sales_fresh else set())
-    max_units = max([x['units'] for x in sales['routes'].values()] or [1])
     allowed_routes, gate_count = [], 0
     for origin,dest in sorted(route_keys):
         if not route_allowed(origin, dest) or (weights and weights.get(origin,0)<50):
@@ -918,14 +1015,17 @@ def _campaign_product_matrix(competitiveness, recommendations, market,
         evidence = intel.get((origin,dest),{})
         units = sales['routes'].get((origin,dest),{}).get('units',0) if sales_fresh else 0
         # Country size and low prices alone cannot establish corridor demand.
-        ads_qualifies = ((_campaign_number(evidence.get('Baseline')) or 0)>=CAMPAIGN_MIN_ADS_BASELINE
-                         and (_campaign_number(evidence.get('IntelligenceScore')) or 0)>=45
-                         and (_campaign_number(evidence.get('Coverage')) or 0)>=50)
-        if units < CAMPAIGN_MIN_SALES_UNITS and not ads_qualifies:
+        if units < CAMPAIGN_MIN_SALES_UNITS:
             gate_count += 1
             continue
         allowed_routes.append((origin,dest))
-    if not allowed_routes or recommendations.empty or market.empty:
+    # Normalize sales within each origin market. A worldwide maximum made
+    # otherwise strong routes from smaller origins score below the UI cutoff.
+    max_units_by_origin = {}
+    for origin, dest in allowed_routes:
+        route_units = sales['routes'].get((origin, dest), {}).get('units', 0)
+        max_units_by_origin[origin] = max(max_units_by_origin.get(origin, 0), route_units)
+    if not allowed_routes or recommendations.empty:
         return pd.DataFrame(), f'No campaigns meet demand and pricing evidence requirements. {sales["note"]}; {gate_count} routes excluded by demand/origin checks.'
 
     market_index = _index_market_offers(market)
@@ -949,7 +1049,7 @@ def _campaign_product_matrix(competitiveness, recommendations, market,
             continue
         plan = _campaign_plan(row.get('Plan'))
         days, current = _campaign_number(row.get('Days')), _campaign_number(row.get('CurrentNetPrice'))
-        if not plan or days not in [1,3,7,10,15,30] or current is None or current<=0:
+        if not plan or days not in [1,3,7,10,15,30]:
             continue
         currency = _text(row.get('Currency')).upper()
         if currency not in ('EUR','USD'):
@@ -961,30 +1061,67 @@ def _campaign_product_matrix(competitiveness, recommendations, market,
                 conflicting.add(key)
         else:
             anchor_rows[key] = row
-    products = {}
+    products, all_products = {}, {}
     for (dest,plan,days,currency), row in anchor_rows.items():
-        if (dest,plan,days,currency) in conflicting:
-            continue
         current, floor = _campaign_number(row.get('CurrentNetPrice')), _campaign_number(row.get('CostFloor'))
         gb = _campaign_number(row.get('GB')) or 0
-        if floor is None or floor<0 or current<floor:
+        product = {
+            'DestinationISO':dest,'Country':names.get(dest,_text(row.get('Country')) or dest),
+            'Plan':plan,'Days':days,'GB':gb,'Currency':currency,'CurrentPrice':current,
+            'CurrentListPrice':_campaign_number(row.get('CurrentListPrice')),
+            'ExistingPromo':_boolish(row.get('HasActivePromo')),'CostFloor':floor,
+            'BenchmarkPrice':None,'BenchmarkMethod':'Unavailable','Providers':0,'ProviderCount':0,
+            'GapPct':None,'ComparableOffers':[],
+            'CountryMovement':country_movements.get((dest,currency),{}),
+            'CompetitiveScore':None,'PriceRoomPct':None,'ProposedPrice':None,
+            'ProposedRoomPct':None,'DiscountPct':None,'CampaignAction':None,
+            'CompetitorMovement28d':None,'RaisedProviders':'','PackMovementEvidence':{},
+            'ProductCandidate':f'{plan} {days} days','PriceEligible':False,'PriceBlockReason':'',
+        }
+        product_key = (dest,plan,days,currency)
+        if product_key in conflicting:
+            product['PriceBlockReason'] = 'Conflicting current-price anchors'
+            all_products.setdefault(dest,[]).append(product)
+            continue
+        if current is None or current<=0:
+            product['PriceBlockReason'] = 'Current price is missing or invalid'
+            all_products.setdefault(dest,[]).append(product)
+            continue
+        if floor is None or floor<0:
+            product['PriceBlockReason'] = 'A valid cost floor is unavailable'
+            all_products.setdefault(dest,[]).append(product)
+            continue
+        if current<floor:
+            product['PriceBlockReason'] = 'Current net price is below the cost floor'
+            all_products.setdefault(dest,[]).append(product)
             continue
         market_group = market_index.get((dest,float(days)))
         if market_group is None:
+            product['PriceBlockReason'] = 'No trusted market benchmark at this exact duration'
+            all_products.setdefault(dest,[]).append(product)
             continue
         if 'observed_date' in market_group:
             valid_dates = market_group['observed_date'].map(_campaign_date)
             market_group = market_group.loc[pd.Series([d is not None and 0<=(as_of-d).days<=CAMPAIGN_MAX_SOURCE_AGE_DAYS for d in valid_dates], index=market_group.index, dtype=bool)]
             if market_group.empty:
+                product['PriceBlockReason'] = 'No fresh trusted market benchmark at this exact duration'
+                all_products.setdefault(dest,[]).append(product)
                 continue
         local_index = {(dest,float(days)):market_group}
         ref = _best_market_reference_for_country(market,iso=dest,days=float(days),gb=gb,
                      unlimited=plan=='Unlimited',currency=currency,market_index=local_index,include_offers=True)
         if not ref:
+            product['PriceBlockReason'] = 'No trusted benchmark for this plan, currency, duration and allowance'
+            all_products.setdefault(dest,[]).append(product)
             continue
         benchmark = ref['BestBenchmarkPrice']
+        product.update({'BenchmarkPrice':benchmark,'BenchmarkMethod':ref['BenchmarkMethod'],
+                        'Providers':ref['Providers'],'ProviderCount':ref['ProviderCount'],
+                        'GapPct':current/benchmark-1,'ComparableOffers':ref['ComparableOffers']})
         price = _campaign_price(current,floor,benchmark,_campaign_number(row.get('GuardrailLower')))
         if price is None:
+            product['PriceBlockReason'] = 'No safe promotional price under the current floor and guardrails'
+            all_products.setdefault(dest,[]).append(product)
             continue
         moves = movement_index.get((dest,float(days)))
         change, moved_providers, pack_evidence = None, [], {}
@@ -1001,76 +1138,89 @@ def _campaign_product_matrix(competitiveness, recommendations, market,
             if len(provider_changes)>=BEST_MARKET_MIN_PROVIDERS:
                 change = _trimmed_mean(provider_changes)
                 moved_providers = [str(p) for p,v in provider_changes.items() if v>MIN_MATERIAL_CHANGE_PCT]
-        products.setdefault(dest,[]).append({
-            'DestinationISO':dest,'Country':names.get(dest,_text(row.get('Country')) or dest),
-            'Plan':plan,'Days':days,'GB':gb,'Currency':currency,'CurrentPrice':current,
-            'CurrentListPrice':_campaign_number(row.get('CurrentListPrice')),
-            'ExistingPromo':_boolish(row.get('HasActivePromo')),'CostFloor':floor,
-            'BenchmarkPrice':benchmark,'BenchmarkMethod':ref['BenchmarkMethod'],'Providers':ref['Providers'],
-            'ProviderCount':ref['ProviderCount'],'GapPct':current/benchmark-1,
-            'ComparableOffers':ref['ComparableOffers'],
-            'CountryMovement':country_movements.get((dest,currency),{}),
+        product.update({
             'CompetitiveScore':max(0,min(100,100*(1-price['gap']))),
             'PriceRoomPct':(current-floor)/current,'ProposedPrice':price['price'],
             'ProposedRoomPct':price['room'],'DiscountPct':price['discount'],'CampaignAction':price['action'],
             'CompetitorMovement28d':change,'RaisedProviders':', '.join(moved_providers),
-            'PackMovementEvidence':pack_evidence,
-            'ProductCandidate':f'{plan} {days} days',
+            'PackMovementEvidence':pack_evidence,'PriceEligible':True,
         })
+        all_products.setdefault(dest,[]).append(product)
+        products.setdefault(dest,[]).append(product)
     result, blocked = [], 0
     for origin,dest in allowed_routes:
-        options = products.get(dest,[])
-        if not options:
+        all_options = all_products.get(dest,[])
+        if not all_options:
             blocked += 1
             continue
         currency = 'EUR' if origin in EU_COUNTRIES else 'USD'
-        options = [x for x in options if x['Currency']==currency]
-        if not options:
+        all_options = [x for x in all_options if x['Currency']==currency]
+        if not all_options:
             blocked += 1
             continue
+        options = [x for x in products.get(dest,[]) if x['Currency']==currency]
+        if not options:
+            blocked += 1
         evidence = intel.get((origin,dest),{})
         sale = sales['routes'].get((origin,dest),{}) if sales_fresh else {}
         units = sale.get('units',0)
-        route_max = max([sales['skus'].get((origin,dest,x['Plan'],x['Days']),0) for x in options] or [0]) if sales_fresh else 0
-        dest_max = max([sales['destination_skus'].get((dest,x['Plan'],x['Days']),0) for x in options] or [0]) if sales_fresh else 0
-        def product_score(x):
-            route_sku = sales['skus'].get((origin,dest,x['Plan'],x['Days']),0) if sales_fresh else 0
-            dest_sku = sales['destination_skus'].get((dest,x['Plan'],x['Days']),0) if sales_fresh else 0
-            popularity = (0.8*route_sku/route_max if route_max else 0)+(0.2*dest_sku/dest_max if dest_max else 0)
-            movement = x['CompetitorMovement28d']
-            movement_score = max(0,min(100,50+500*movement)) if movement is not None else 0
-            fit = 100 if x['Days'] in (7,10) else 50
-            if route_max or dest_max:
-                return 55*popularity+0.25*x['CompetitiveScore']+0.10*movement_score+0.10*fit
-            return 0.70*x['CompetitiveScore']+0.15*movement_score+0.15*fit
-        best = max(options,key=lambda x:(product_score(x),-x['DiscountPct'],-x['Days'])).copy()
-        strength = 100*math.log1p(units)/math.log1p(max(1,max_units)) if units else 0
+        route_skus = {
+            (x['Plan'], x['Days']): sales['skus'].get((origin,dest,x['Plan'],x['Days']),0)
+            for x in all_options
+        }
+        destination_skus = {
+            (x['Plan'], x['Days']): sales['destination_skus'].get((dest,x['Plan'],x['Days']),0)
+            for x in all_options
+        }
+        product_choices = _campaign_product_choices(
+            all_options, route_skus, destination_skus, units, sales_fresh)
+        best = product_choices['balanced']['primary']
+        strength = 100*units/max(1,max_units_by_origin.get(origin, 1)) if units else 0
         base = _campaign_number(evidence.get('Baseline')) or 0
         intelligence = _campaign_number(evidence.get('IntelligenceScore')) or 0
-        move = best['CompetitorMovement28d']
+        move = best.get('CompetitorMovement28d')
         move_score = max(0,min(100,50+move*500)) if move is not None else 0
-        # Independent components avoid counting sales twice through Intelligence.
-        sim_factor = CAMPAIGN_EEA_FACTOR if origin in CAMPAIGN_EEA and dest in CAMPAIGN_EEA else 1.0
-        signals = {'sales': strength, 'ads': base,
+        # A price-position shock only qualifies when it is corroborated by
+        # multiple comparable providers and the route has material sales.
+        price_shift = bool(
+            units >= CAMPAIGN_LOW_ROUTE_SALES_UNITS
+            and move is not None and abs(move) >= 0.10
+            and (best.get('PackMovementEvidence') or {}).get('providers', 0) >= 2
+        )
+        major_event = any(
+            _campaign_number(event.get('planning_score')) is not None
+            and _campaign_number(event.get('planning_score')) >= 70
+            and bool(_text(event.get('source')))
+            for event in evidence.get('EventDetails', []) if isinstance(event, dict)
+        )
+        seasonality = _campaign_number(evidence.get('Seasonality')) or 0
+        trends = _campaign_number(evidence.get('Momentum')) or 0
+        ads_shift = bool(base >= 70 and intelligence >= 60)
+        trends_shift = trends >= 75
+        seasonality_shift = seasonality >= 75
+        # Sales anchor the sales-led profiles; exceptional route evidence
+        # modifies that score instead of competing as routine weighted inputs.
+        sales_modifier = (1.25 if ads_shift else 1.0)
+        sales_modifier *= (1.25 if trends_shift else 1.0)
+        sales_modifier *= (1.25 if seasonality_shift else 1.0)
+        sales_modifier *= (1.50 if major_event else 1.0)
+        sales_modifier *= (1.25 if price_shift else 1.0)
+        sales_modifier = min(sales_modifier, 2.5)
+        adjusted_sales_strength = min(100, strength * sales_modifier)
+        signals = {'sales': adjusted_sales_strength, 'ads': base,
                    'trends': _campaign_number(evidence.get('Momentum')) or 0,
                    'context': sum((_campaign_number(evidence.get(k)) or 0) for k in ('Seasonality','Holiday','EventsScore')) / 3,
-                   'competitive': best['CompetitiveScore'], 'movement': move_score,
-                   'room': best['ProposedRoomPct'] * 100}
+                   'competitive': _campaign_number(best.get('CompetitiveScore')) or 0, 'movement': move_score,
+                   'room': (_campaign_number(best.get('ProposedRoomPct')) or 0) * 100}
+        sim_factor = 1.0
         profile_scores = _campaign_profile_scores(signals, sim_factor)
         priority = profile_scores['balanced']
         scale_factor = 1.0
         if not defer_priority and max(profile_scores.values()) < CAMPAIGN_MIN_PRIORITY:
             gate_count += 1
             continue
-        sku_units = sales['skus'].get((origin,dest,best['Plan'],best['Days']),0) if sales_fresh else 0
-        dest_units = sales['destination_skus'].get((dest,best['Plan'],best['Days']),0) if sales_fresh else 0
         explanation = [f'{units:g} completed route units in the last 60 days.' if sales_fresh else 'Recent sales export unavailable or stale.']
-        if sku_units:
-            explanation.append(f'{sku_units:g} units match this pack and duration on this route.')
-        elif dest_units:
-            explanation.append(f'{dest_units:g} units of this pack/duration sold across origins for this destination; route SKU demand unproven.')
-        else:
-            explanation.append('No matched product sales; pack choice uses price evidence and the 7/10-day planning preference.')
+        explanation.append(best['ProductSelectionNote'])
         if _campaign_number(evidence.get('Momentum')) is not None:
             explanation.append(f'Google Trends proxy {evidence["Momentum"]:g}/100; this is a search-interest indicator, not traveller volume.')
         if base:
@@ -1090,17 +1240,21 @@ def _campaign_product_matrix(competitiveness, recommendations, market,
         data = dict(evidence)
         data.update(best)
         data.update({'Origin':origin,'OriginName':names.get(origin,origin),'SalesUnits':units,
-                     'SkuSalesUnits':sku_units,'DestinationSkuUnits':dest_units,
+                     'SkuSalesUnits':best['SkuSalesUnits'],'DestinationSkuUnits':best['DestinationSkuUnits'],
                      'CampaignPriorityScore':round(priority,1),'Why':explanation,
                      'ProfileScores':profile_scores,'PrioritySignals':signals,
+                     'ProductChoicesByProfile':product_choices,
                      'SalesAsOf':str(sales['as_of'] or ''),'ScaleFactor':scale_factor,
-                     'SimFactor':sim_factor,'ProductSalesBasis':'route SKU' if sku_units else 'destination SKU' if dest_units else 'price-led hypothesis'})
+                     'SimFactor':1.0,'SalesPriorityModifier':sales_modifier,
+                     'VerifiedPriceShift':price_shift,'VerifiedMajorEvent':major_event,
+                     'VerifiedAdsShift':ads_shift,'VerifiedTrendsShift':trends_shift,
+                     'VerifiedSeasonalityShift':seasonality_shift})
         result.append(data)
     frame = pd.DataFrame(result)
     if not frame.empty:
         frame = frame.sort_values(['CampaignPriorityScore','SalesUnits','Origin','DestinationISO'],ascending=[False,False,True,True]).drop_duplicates(['Origin','DestinationISO']).reset_index(drop=True)
     note = (f'{len(frame)} eligible route candidates; up to {CAMPAIGN_MAX_COUNT} displayed for the selected profile and filters; {gate_count} routes did not meet demand/priority rules; '
-            f'{blocked} had no feasible product with a trusted benchmark, reporting currency and known floor. {sales["note"]}. '
+            f'{blocked} had no safe promotional price; sales-led package recommendations remain visible with the blocker explained. {sales["note"]}. '
             f'Intelligence: {len(intel)} fresh scored routes. Origin weights: {"loaded" if weights else "unavailable; demand evidence still required"}.')
     return frame,note
 
@@ -1181,6 +1335,15 @@ def _campaign_briefs_html(campaigns, note, as_of=None, coverage=None,
         return 'Not available' if n is None else f'{n:,.{digits}f}'.replace(',','~').replace('.',',').replace('~','.')
     def text(value):
         return escape(_text(value))
+    def product_price_decision(product):
+        price = _campaign_number(product.get('ProposedPrice'))
+        if not product.get('PriceEligible', price is not None) or price is None:
+            reason = product.get('PriceBlockReason') or 'no safe price was established'
+            return None, 'Price/promotion blocked: ' + _text(reason)
+        if _campaign_number(product.get('DiscountPct')) == 0:
+            return price, ('Keep existing promo; no further discount' if product.get('ExistingPromo')
+                           else 'No new promo needed')
+        return price, f'Test {fmt(product["DiscountPct"]*100,1)}% off current net price'
     cards, briefs = [], {}
     coverage = coverage or {}
     upcoming_events = upcoming_events or []
@@ -1244,19 +1407,15 @@ def _campaign_briefs_html(campaigns, note, as_of=None, coverage=None,
             segments = '; '.join(t['segment'] for t in coverage_topics[:3])
             interests = '; '.join(t['interest'] for t in coverage_topics[:3])
             segment_basis = 'Audience hypotheses from destination coverage; not origin-specific measurements' 
-        segments = segments or f'Travellers from {row.get("OriginName",row["Origin"])} visiting {row["Country"]}; test the {row["Days"]}-day connectivity pack'
+        segments = segments or f'Travellers from {row.get("OriginName",row["Origin"])} visiting {row["Country"]}; test a destination connectivity pack'
         interests = interests or 'Destination travel intent; no supported lifestyle interests available.'
-        page = next((e.get('landing') for e in events if e.get('landing')),f'Existing {row["Country"]} destination page; highlight {row["ProductCandidate"]}.')
-        angle = f'{row["Country"]} connectivity for your {row["Days"]}-day trip.'
+        page = next((e.get('landing') for e in events if e.get('landing')),f'Existing {row["Country"]} destination page; highlight the selected connectivity pack.')
+        angle = f'{row["Country"]} connectivity for your trip.'
         if coverage_topics:
             angle = f'Test {row["Country"]} travel messaging around '+', '.join(t['interest'].lower() for t in coverage_topics[:2])+'.'
             page = f'Existing {row["Country"]} destination page; test useful modules for '+', '.join(t['interest'].lower() for t in coverage_topics[:3])+'.'
         elif events:
             angle = f'Stay connected during {events[0]["title"]} in {row["Country"]}.'
-        price = row['ProposedPrice']
-        ccy = row['Currency']
-        decision = ('Keep existing promo; no further discount' if row.get('ExistingPromo') else 'No new promo needed') if row['DiscountPct']==0 else f'Test {fmt(row["DiscountPct"]*100,1)}% off current net price'
-        why = '<ul>'+''.join('<li>'+text(x)+'</li>' for x in row['Why'])+'</ul>'
         event_html = ''
         for ev in events[:4]:
             url = ev.get('source','')
@@ -1266,55 +1425,145 @@ def _campaign_briefs_html(campaigns, note, as_of=None, coverage=None,
                 event_html += '<br><small>Catalogue event-wide audience estimate: '+text(ev['audience'])+'; not a corridor forecast.</small>'
             event_html += '</div>'
         event_html = event_html or '<p>No concrete matched event in the current or next month. Use destination-led messaging.</p>'
-        brief = (f'{route}\nPlanning month: {planning_label}\nProduct: {row["ProductCandidate"]}\nCampaign: {campaign_start} to {campaign_end}\n'
-                 f'Proposed customer price: {price:.2f} {ccy}\nPrice decision: {decision}\n'
-                 f'Target segment ({segment_basis}): {segments}\nInterests: {interests}\n'
-                 f'Landing page: {page}\nMessage angle: {angle}\n'
-                 f'Why: '+ ' '.join(row['Why'])+'\nEvents: '+('; '.join(f'{e["title"]} ({e["start"]} to {e.get("end") or e["start"]}) {e.get("source","")}' for e in events) or 'No concrete event matched')+'\n'+coverage_export+'\nProposal requires campaign approval.')
-        brief += '\nMonthly planning evidence: '+' '.join(row.get('PlanningNotes',[]))
-        offers = row.get('ComparableOffers', [])
-        offers = offers if isinstance(offers, list) else []
-        if offers:
-            brief += '\nObserved comparable offers (same duration):\n' + '\n'.join(
-                f"{x['provider']}: {x['plan']}, {x['days']:g} days, "
-                + ('Unlimited; fair-use terms unverified' if x['unlimited'] else f"{x['gb']:g} GB")
-                + f"; {x['price']:.2f} {x['currency']}; snapshot {x['observed'] or 'unavailable'}"
-                for x in offers)
-        country_move = row.get('CountryMovement', {})
-        if isinstance(country_move, dict) and country_move:
-            brief += f"\nCountry competitor history: {country_move['increases']} matched offers increased, {country_move['decreases']} decreased, out of {country_move['offers']} observed offers in the 28-day comparison."
-        briefs[ident] = brief
-        price_evidence = _campaign_price_evidence_html(row, fmt)
+        product_choices = row.get('ProductChoicesByProfile') or {}
+        fallback_product = dict(row)
+        fallback_product.setdefault('SkuSalesUnits', row.get('SkuSalesUnits', 0))
+        fallback_product.setdefault('DestinationSkuUnits', row.get('DestinationSkuUnits', 0))
+        fallback_product.setdefault('ProductSalesBasis', row.get('ProductSalesBasis', 'price-led hypothesis'))
+        fallback_product.setdefault('ProductSelectionNote', 'Selected package; package-level sales evidence is unavailable.')
+        product_choices = product_choices or {
+            profile: {'primary': fallback_product, 'secondary': None}
+            for profile in CAMPAIGN_PROFILE_WEIGHTS
+        }
+        briefs[ident] = {}
+        for profile, choice in product_choices.items():
+            primary = choice['primary']
+            secondary = choice.get('secondary')
+            price, decision = product_price_decision(primary)
+            price_line = (f'Proposed customer price: {price:.2f} {primary["Currency"]}'
+                          if price is not None else f'No price/promotion proposed: {decision}')
+            brief = (f'{route}\nRanking profile: {profile}\nPlanning month: {planning_label}\n'
+                     f'Product: {primary["ProductCandidate"]}\nCampaign: {campaign_start} to {campaign_end}\n'
+                     f'{price_line}\n'
+                     f'Price decision: {decision}\nPackage selection: {primary["ProductSelectionNote"]}\n'
+                     f'Route package sales: {fmt(primary.get("SkuSalesUnits"))} units; '
+                     f'destination package sales: {fmt(primary.get("DestinationSkuUnits"))} units.\n')
+            if secondary:
+                secondary_price, secondary_decision = product_price_decision(secondary)
+                secondary_gap = _campaign_number(secondary.get('GapPct'))
+                brief += (f'Secondary package: {secondary["ProductCandidate"]}; '
+                          +(f'{secondary_price:.2f} {secondary["Currency"]}' if secondary_price is not None
+                            else secondary_decision)
+                          +(f'; current price gap to trusted benchmark: {fmt(secondary_gap*100,1)}%' if secondary_gap is not None else '')
+                          +f'; route sales {fmt(secondary.get("SkuSalesUnits"))}, destination sales '
+                          f'{fmt(secondary.get("DestinationSkuUnits"))}.\n')
+            brief += (f'Target segment ({segment_basis}): {segments}\nInterests: {interests}\n'
+                      f'Landing page: {page}\nMessage angle: {angle}\n'
+                      f'Route evidence: '+ ' '.join(
+                          row.get('Why', [])[:1] + row.get('Why', [])[2:-1]
+                      )+'\n'
+                      f'Events: '+('; '.join(f'{e["title"]} ({e["start"]} to {e.get("end") or e["start"]}) {e.get("source","")}' for e in events) or 'No concrete event matched')+'\n'+coverage_export+'\nProposal requires campaign approval.')
+            brief += '\nMonthly planning evidence: '+' '.join(row.get('PlanningNotes',[]))
+            offers = primary.get('ComparableOffers', [])
+            offers = offers if isinstance(offers, list) else []
+            if offers:
+                brief += '\nObserved comparable offers (same duration):\n' + '\n'.join(
+                    f"{x['provider']}: {x['plan']}, {x['days']:g} days, "
+                    + ('Unlimited; fair-use terms unverified' if x['unlimited'] else f"{x['gb']:g} GB")
+                    + f"; {x['price']:.2f} {x['currency']}; snapshot {x['observed'] or 'unavailable'}"
+                    for x in offers)
+            country_move = row.get('CountryMovement', {})
+            if isinstance(country_move, dict) and country_move:
+                brief += f"\nCountry competitor history: {country_move['increases']} matched offers increased, {country_move['decreases']} decreased, out of {country_move['offers']} observed offers in the 28-day comparison."
+            briefs[ident][profile] = brief
+        profile_groups = {}
+        for profile in CAMPAIGN_PROFILE_WEIGHTS:
+            choice = product_choices.get(profile) or product_choices['balanced']
+            primary = choice['primary']
+            secondary = choice.get('secondary')
+            key = (primary['ProductCandidate'],
+                   secondary['ProductCandidate'] if secondary else '')
+            group = profile_groups.setdefault(key, {'profiles': [], 'choice': choice})
+            group['profiles'].append(profile)
         profile_scores = row.get('ProfileScores', {k:row['CampaignPriorityScore'] for k in CAMPAIGN_PROFILE_WEIGHTS})
         score_data = escape(json.dumps(profile_scores), quote=True)
         signals = row.get('PrioritySignals', {})
         signal_rows = ''.join('<tr data-signal="'+key+'" data-value="'+str(signals.get(key,0))+'"><td>'+key.title()+'</td><td>'+fmt(signals.get(key,0),1)+'</td><td class="signal-weight"></td><td class="signal-contribution"></td></tr>' for key in CAMPAIGN_PROFILE_WEIGHTS['balanced'])
-        score_breakdown = '<details><summary>Priority calculation · selected profile</summary><table><thead><tr><th>Signal</th><th>Score / 100</th><th>Weight</th><th>Points</th></tr></thead><tbody>'+signal_rows+'</tbody></table><small>Missing signals contribute zero. Final SIM relevance multiplier: '+fmt(row.get('SimFactor',1),2)+'. Points may differ slightly from the final score due to rounding.</small></details>'
+        score_breakdown = '<details><summary>Route priority calculation · selected profile</summary><table><thead><tr><th>Signal</th><th>Score / 100</th><th>Weight</th><th>Points</th></tr></thead><tbody>'+signal_rows+'</tbody></table><small>Missing signals contribute zero. Route competitiveness and floor signals use the sales-led primary package. Final SIM relevance multiplier: '+fmt(row.get('SimFactor',1),2)+'. Points may differ slightly from the final score due to rounding.</small></details>'
+        route_why_items = row.get('Why', [])
+        route_why_items = (route_why_items[:1] + route_why_items[2:-1]) if len(route_why_items) > 2 else route_why_items
+        route_why = '<ul>'+''.join('<li>'+text(x)+'</li>' for x in route_why_items)+'</ul>'
+        product_variants = []
+        for group in profile_groups.values():
+            profiles = group['profiles']
+            choice = group['choice']
+            primary = choice['primary']
+            secondary = choice.get('secondary')
+            price, decision = product_price_decision(primary)
+            ccy = primary['Currency']
+            hidden = '' if 'balanced' in profiles else ' hidden'
+            profile_key = ' '.join(profiles)
+            secondary_html = ''
+            if secondary:
+                promoted = primary['ProductCandidate'] != row['ProductCandidate']
+                secondary_basis = choice.get('secondary_basis')
+                secondary_label = ('Sales-led package retained as secondary' if promoted else
+                                   'Price-safe alternative' if secondary_basis == 'price_safe' else
+                                   'Competitiveness-led alternative')
+                secondary_gap = _campaign_number(secondary.get('GapPct'))
+                secondary_price, secondary_decision = product_price_decision(secondary)
+                secondary_html = (
+                    '<div class="campaign-alternative"><b>'+text(secondary_label)+': '
+                    +text(secondary['ProductCandidate'])+'</b> · '
+                    +(fmt(secondary_price,2)+' '+text(secondary['Currency']) if secondary_price is not None
+                      else text(secondary_decision))
+                    +(' · current price '+fmt(secondary_gap*100,1)+'% vs benchmark' if secondary_gap is not None else '')
+                    +' · route sales '+fmt(secondary.get('SkuSalesUnits'))+' · destination sales '+fmt(secondary.get('DestinationSkuUnits'))
+                    +'<br><small>'+text(secondary.get('ProductSelectionNote') or '')+'</small></div>')
+            product_evidence = _campaign_price_evidence_html(primary, fmt)
+            price_display = (f'{fmt(price,2)} {text(ccy)}' if price is not None
+                             else 'No safe campaign price')
+            proposal_details = (f'Current net: <b>{fmt(primary.get("CurrentPrice"),2)} {text(ccy)}</b> → proposed <b>{fmt(price,2)} {text(ccy)}</b>'
+                                if price is not None else
+                                f'Current net: <b>{fmt(primary.get("CurrentPrice"),2)} {text(ccy)}</b>; no price or promotion proposed.')
+            product_variants.append(
+                f'''<div class="campaign-product-variant" data-product-profiles="{text(profile_key)}"{hidden}>
+<div class="campaign-product">{text(primary['ProductCandidate'])} · {price_display} <span class="pill">{text(decision)}</span></div>
+{secondary_html}
+<details class="campaign-product-evidence"><summary>Package sales, benchmark and comparable offers</summary>
+<p>{proposal_details}<br>Comparable benchmark: {fmt(primary.get('BenchmarkPrice'),2)} {text(ccy)} ({text(primary.get('BenchmarkMethod'))})<br>Internal cost floor: {fmt(primary.get('CostFloor'),2)} {text(ccy)}<br>Room above floor: {fmt((primary.get('PriceRoomPct') or 0)*100,1)}% now → {fmt((primary.get('ProposedRoomPct') or 0)*100,1)}% proposed<br><small>Price minus floor as a share of price; not accounting margin. {text(primary.get('PriceBlockReason') or '')}</small></p>
+<p>{fmt(primary.get('SkuSalesUnits'))} units match this route, pack and duration; {fmt(primary.get('DestinationSkuUnits'))} across origins. Selection basis: {text(primary.get('ProductSalesBasis'))}. {text(primary.get('ProductSelectionNote'))}</p>
+<h4>Comparable offers and recent price moves</h4>{product_evidence}</details></div>''')
         cards.append(f'''<article hidden class="campaign-card" id="{ident}" data-month="{planning_month}" data-scores="{score_data}" data-units="{row['SalesUnits']}" data-start="{campaign_start}" data-end="{campaign_end}" data-origin="{text(row['Origin'])}" data-destination="{text(row['DestinationISO'])}">
 <div class="campaign-head"><label><input type="checkbox" class="campaign-pick" value="{ident}" checked> <b><span class="campaign-rank">{rank}</span>. {text(route)}</b></label><span class="campaign-score"><span class="campaign-score-value">{fmt(row['CampaignPriorityScore'],1)}</span><small>priority / 100</small></span></div>
-<div class="campaign-product">{text(row['ProductCandidate'])} · {fmt(price,2)} {ccy} <span class="pill">{text(decision)}</span></div>
+{''.join(product_variants)}
 <details class="campaign-body"><summary>View campaign details</summary>
 <p><b>Planning month:</b> {text(planning_label)} · monthly scenario, not a sales forecast</p>{planning_notes}
 <p><b>Campaign:</b> {campaign_start} → {campaign_end} · {'Start now' if campaign_start<=as_of else 'Prepare for '+str(campaign_start)}<br><small>{text(timing_basis)}</small></p>
-<section class="campaign-price"><h3>Product and price</h3><p>Current net: <b>{fmt(row['CurrentPrice'],2)} {ccy}</b> → proposed <b>{fmt(price,2)} {ccy}</b><br>Comparable benchmark: {fmt(row['BenchmarkPrice'],2)} {ccy} ({text(row['BenchmarkMethod'])})<br>Internal cost floor: {fmt(row['CostFloor'],2)} {ccy}<br>Room above floor: {fmt(row['PriceRoomPct']*100,1)}% now → {fmt(row['ProposedRoomPct']*100,1)}% proposed<br><small>Price minus floor as a share of price; not accounting margin.</small></p><p>{fmt(row['SkuSalesUnits'])} units match this route, pack and duration; {fmt(row['DestinationSkuUnits'])} across all origins. Selection basis: {text(row['ProductSalesBasis'])}.</p><h4>Comparable offers and recent price moves</h4>{price_evidence}</section>
 <section class="campaign-audience"><h3>Audience and creative</h3><p><b>{text(segment_basis)}:</b> {text(segments)}</p><p><b>Interests:</b> {text(interests)}</p><p><b>Page:</b> {text(page)}</p><p><b>Message:</b> {text(angle)}</p></section>
-{score_breakdown}<details open><summary>Why this route and product</summary>{why}<p class="note">Intelligence score {fmt(row.get('IntelligenceScore'),1)} · evidence coverage {fmt(row.get('Coverage'),1)}% · score snapshot {text(row.get('ScoreDate')) or 'unavailable'} · sales export {text(row.get('SalesAsOf')) or 'unavailable'}. Planning priority, not a sales forecast.</p></details>
+{score_breakdown}<details open><summary>Why this route</summary>{route_why}<p class="note">Intelligence score {fmt(row.get('IntelligenceScore'),1)} · evidence coverage {fmt(row.get('Coverage'),1)}% · score snapshot {text(row.get('ScoreDate')) or 'unavailable'} · sales export {text(row.get('SalesAsOf')) or 'unavailable'}. Planning priority, not a sales forecast.</p></details>
 <details open><summary>Destination coverage · last 60 days</summary>{coverage_panel}</details>
 <details><summary>Concrete events and sources ({len(events)})</summary>{event_html}</details><button type="button" onclick="copyCampaignBrief('{ident}')">Copy agency brief</button></details></article>''')
     payload = json.dumps(briefs,ensure_ascii=False).replace('<','\\u003c').replace('>','\\u003e').replace('&','\\u0026')
-    result = '<section class="campaign-section"><h2>Next campaigns</h2><p>Up to 20 routes with demand evidence, a specific product and a feasible price. Proposals require commercial approval.</p>'
+    result = '<section class="campaign-section"><h2>Next campaigns</h2><p>Up to 20 routes with demand evidence and a specific product recommendation. A campaign price is shown only when pricing safeguards pass; proposals require commercial approval.</p>'
     result += weekly_research_html
     result += '''<div class="campaign-controls"><label>Ranking profile <select id="campaign-profile"><option value="conservative">Conservative · sales-led</option><option value="balanced" selected>Balanced</option><option value="exploratory">Higher risk · demand-led</option></select></label><label>Planning month <select id="campaign-period">'''+month_options+'''</select></label><label>Origin <select id="campaign-origin"><option value="">All origins</option></select></label><label>Destination <select id="campaign-destination"><option value="">All destinations</option></select></label><button type="button" onclick="downloadCampaignBriefs()">Download selected agency briefs</button><span id="campaign-visible"></span></div>'''
     result += event_section
     result += '<p class="note">'+escape(note)+'</p>'
-    result += '<p class="note">Planning month selects the travel opportunity window. Rankings use month-specific seasonality, origin holidays, matched events and available historical Ads seasonality. Sales, Trends and prices are the latest observations, not future forecasts. Advertising can start before the planning month.</p><p id="campaign-profile-note"></p><div id="campaign-cards">'+''.join(cards)+'</div><p id="campaign-empty" hidden>No eligible campaigns meet the priority threshold for this planning month and these filters.</p>'
-    result += '''<details class="campaign-method"><summary>Ranking and promotion rules</summary><p>At least 5 completed route units in 60 days, or Ads baseline ≥40 plus Intelligence score ≥45 and coverage ≥50. Origin weight ≥50 when the input is available. Domestic and intra-EU routes excluded throughout the pipeline. Sales, score and competitor snapshots must be no more than 14 days old. Missing evidence contributes zero, never extra weight.</p><p>Ranking profiles use independent 0–100 signals, avoiding double-counting sales through the Intelligence score. Missing signals contribute zero; weights are never redistributed. Minimum priority 35. No additional demand-scale multiplier is applied. The intra-EEA SIM factor remains 0.75 for permitted routes.</p><table><thead><tr><th>Profile</th><th>Sales</th><th>Ads</th><th>Trends</th><th>Context</th><th>Competitiveness</th><th>Pack movement</th><th>Floor room</th></tr></thead><tbody><tr><td>Conservative</td><td>45%</td><td>10%</td><td>5%</td><td>10%</td><td>20%</td><td>5%</td><td>5%</td></tr><tr><td>Balanced</td><td>30%</td><td>20%</td><td>10%</td><td>10%</td><td>20%</td><td>5%</td><td>5%</td></tr><tr><td>Higher risk</td><td>15%</td><td>30%</td><td>20%</td><td>5%</td><td>20%</td><td>5%</td><td>5%</td></tr></tbody></table><p>Sales strength = log(1 + route units) relative to the largest observed route. Context is the fixed average of seasonality, holiday timing and event score; absent values count as zero. Country-wide moves are supporting context; matched pack movement enters the score. These are planning weights, not calibrated probabilities. Higher risk does not relax demand eligibility, freshness, comparability or floor safeguards. Profile selection changes route ranking, not the chosen product or price. The separate Intelligence score is displayed for reference.</p><p>Product choice favours observed route pack/duration sales, then destination product sales, competitiveness, competitor movement and a 7/10-day planning preference. A missing SKU match is labelled a hypothesis. Promo target is within 5% of the trusted benchmark; rounded down to 0.05, above cost floor +10%, within any lower guardrail and at most 30% below current net price. If infeasible, the product is excluded. Thresholds are editable planning defaults. EU origins use EUR; all other origins use USD. Competitor prices come from the corresponding stored eur_price/usd_price column, with the base price used only when its currency matches. Rows containing both currencies remain eligible regardless of their base currency label.</p><p>Planning months select travel windows, independently of advertising launch dates. Ads monthly adjustment uses a complete 12-month keyword history: historical month divided by annual mean, capped to 0.5–2, applied on the existing logarithmic baseline scale. Missing history leaves the baseline unchanged. Holiday timing uses 35 plus 15 per distinct public-holiday date, capped at 70, when the origin calendar is fresh; otherwise it contributes zero. Only events overlapping the remaining month contribute. Destination seasonality uses that month’s configured model; neutral fallback is labelled. These heuristics are monthly planning scenarios, not calibrated forecasts. Event audiences are catalogue estimates for the whole event. Suggested messages and timing require review. Agency exports omit internal cost floors.</p></details></section>'''
+    result += '<p class="note">Planning month selects the travel opportunity window. Sales lead the conservative and balanced rankings; balanced also weighs strong Ads, Trends, event and price signals. The higher-risk profile gives those signals more influence. Sales, Trends and prices are latest observations, not forecasts.</p><p id="campaign-profile-note"></p><div id="campaign-cards">'+''.join(cards)+'</div><p id="campaign-empty" hidden>No eligible campaigns meet the priority threshold for this planning month and these filters.</p>'
+    result += '''<details class="campaign-method"><summary>Ranking and promotion rules</summary>
+<p>At least 5 completed origin→destination sales units in 60 days for every profile; Ads-only routes do not qualify. Origin weight ≥50 when the input is available. Domestic and intra-EU routes are excluded throughout the pipeline. Sales, score and competitor snapshots must be no more than 14 days old.</p>
+<p>Sales-led profiles rank each origin’s destinations by completed origin→destination sales. Scores are normalized within that origin market, so smaller origin markets are not suppressed by a worldwide sales leader. Strong route-specific Ads, Google Trends, seasonality, major sourced events, or corroborated price changes can modify the sales score; routine or missing signals do not displace sales. Higher risk uses broader signals. Minimum priority 35; no EEA-origin discount applies to routes outside the EEA.</p>
+<table><thead><tr><th>Profile</th><th>Sales</th><th>Ads</th><th>Trends</th><th>Context</th><th>Competitiveness</th><th>Pack movement</th><th>Floor room</th></tr></thead><tbody><tr><td>Conservative</td><td>100%</td><td>0%</td><td>0%</td><td>0%</td><td>0%</td><td>0%</td><td>0%</td></tr><tr><td>Balanced</td><td>60%</td><td>10%</td><td>10%</td><td>10%</td><td>5%</td><td>5%</td><td>0%</td></tr><tr><td>Higher risk</td><td>15%</td><td>30%</td><td>20%</td><td>5%</td><td>20%</td><td>5%</td><td>5%</td></tr></tbody></table>
+<p>Sales strength = route units relative to the largest eligible route from that same origin. The sales-score modifier requires Ads baseline ≥70 with Intelligence score ≥60, Trends momentum ≥75, seasonality ≥75, a sourced event scoring ≥70/100, or a ≥10% matched-pack move corroborated by at least two providers. Modifiers combine up to a 2.5× cap; unsupported signals contribute no modifier. These are planning scores, not calibrated probabilities. Higher risk uses broader Ads, Trends, event and price evidence. Conservative and balanced retain the sales-led primary package; a safe price alternative is shown separately.</p>
+<p>Product selection is independent of price eligibility. The primary is the highest-selling package and duration with a known product anchor on the exact origin–destination route over the last 60 days, even if its price cannot safely be promoted. If no route package has matched sales, use the destination’s highest-selling anchored package across origins; if neither has sales, use the strongest current price position when available. When the sales-led primary has no safe price, the report blocks any proposed price or promotion, explains the pricing blocker, and shows a price-safe alternative separately when one exists. A competitiveness-led alternative is shown only when its price is safe and at least 15% below its trusted benchmark. Higher risk may promote that alternative only when fresh route sales are below 10 units in 60 days. A 7-, 10- or 15-day duration is only a tie-break preference; it never overrides actual sales. Promo targets remain within 5% of the trusted benchmark, rounded down to 0.05, above cost floor +10%, within any lower guardrail and at most 30% below current net price. EU origins use EUR; all other origins use USD. Competitor prices use the corresponding stored eur_price/usd_price column, with the base price used only when its currency matches. Rows containing both currencies remain eligible regardless of their base currency label.</p>
+<p>Planning months select travel windows, independently of advertising launch dates. Ads monthly adjustment uses a complete 12-month keyword history: historical month divided by annual mean, capped to 0.5–2, applied on the existing logarithmic baseline scale. Missing history leaves the baseline unchanged. Holiday timing uses 35 plus 15 per distinct public-holiday date, capped at 70, when the origin calendar is fresh; otherwise it contributes zero. Only events overlapping the remaining month contribute. Destination seasonality uses that month’s configured model; neutral fallback is labelled. These heuristics are monthly planning scenarios, not calibrated forecasts. Event audiences are catalogue estimates for the whole event. Suggested messages and timing require review. Agency exports omit internal cost floors.</p></details></section>'''
     result += '<script type="application/json" id="campaign-profile-weights">'+json.dumps(CAMPAIGN_PROFILE_WEIGHTS)+'</script>'
     result += '<script type="application/json" id="campaign-briefs">'+payload+'</script>'
     result += '''<script>
 const campaignBriefs=JSON.parse(document.getElementById('campaign-briefs').textContent);
 const campaignWeights=JSON.parse(document.getElementById('campaign-profile-weights').textContent);
-function selectedCampaignBrief(id){return 'Ranking profile: '+document.getElementById('campaign-profile').selectedOptions[0].text+'\\n'+campaignBriefs[id]}
+function selectedCampaignBrief(id){const profile=document.getElementById('campaign-profile').value,brief=campaignBriefs[id];return 'Ranking profile: '+document.getElementById('campaign-profile').selectedOptions[0].text+'\\n'+(typeof brief==='string'?brief:brief[profile]||brief.balanced||'')}
 async function copyCampaignBrief(id){const value=selectedCampaignBrief(id);try{await navigator.clipboard.writeText(value)}catch(e){const a=document.createElement('textarea');a.value=value;document.body.appendChild(a);a.select();document.execCommand('copy');a.remove()}}
 function downloadCampaignBriefs(){const chosen=[...document.querySelectorAll('.campaign-pick:checked')].filter(x=>!x.closest('article').hidden).map(x=>selectedCampaignBrief(x.value));if(!chosen.length){alert('Select at least one visible campaign.');return}const blob=new Blob([chosen.join('\\n\\n--------------------\\n\\n')],{type:'text/plain;charset=utf-8'}),url=URL.createObjectURL(blob),a=document.createElement('a');a.href=url;a.download='T-Travel-agency-campaign-briefs.txt';a.click();setTimeout(()=>URL.revokeObjectURL(url),1000)}
 (function(){
@@ -1334,18 +1583,300 @@ function downloadCampaignBriefs(){const chosen=[...document.querySelectorAll('.c
        c.profileScores[profile.value]>=35 && c.dataset.month===monthKey;
    }).sort((a,b)=>b.profileScores[profile.value]-a.profileScores[profile.value] || Number(b.dataset.units)-Number(a.dataset.units) || (a.dataset.origin+a.dataset.destination).localeCompare(b.dataset.origin+b.dataset.destination));
    container.replaceChildren();
-   selected.slice(0,20).forEach((c,i)=>{c.hidden=false;c.querySelector('.campaign-rank').textContent=i+1;
+   selected.slice(0,20).forEach((c,i)=>{c.hidden=false;c.querySelectorAll('.campaign-product-variant').forEach(v=>{v.hidden=!v.dataset.productProfiles.split(' ').includes(profile.value)});c.querySelector('.campaign-rank').textContent=i+1;
      c.querySelector('.campaign-score-value').textContent=c.profileScores[profile.value].toLocaleString('de-DE',{minimumFractionDigits:1,maximumFractionDigits:1});c.querySelectorAll('[data-signal]').forEach(r=>{const w=campaignWeights[profile.value][r.dataset.signal];r.querySelector('.signal-weight').textContent=w+'%';r.querySelector('.signal-contribution').textContent=(Number(r.dataset.value)*w/100).toLocaleString('de-DE',{maximumFractionDigits:1})});container.appendChild(c)});
    document.getElementById('campaign-empty').hidden=selected.length>0;
    document.getElementById('campaign-visible').textContent=Math.min(20,selected.length)+' shown · '+selected.length+' eligible for these filters';
-   const notes={conservative:'Sales 45% · Ads 10% · Trends 5%. Favours demonstrated route sales.',balanced:'Sales 30% · Ads 20% · Trends 10%. Balances observed sales and search signals.',exploratory:'Sales 15% · Ads 30% · Trends 20%. Favours search-led opportunities; search interest does not prove travel demand.'};
-   document.getElementById('campaign-profile-note').textContent=notes[profile.value]+' Product selection and price safeguards stay unchanged. All eligible routes are re-ranked before selecting the top 20.';
+   const notes={conservative:'Sales-only route ranking. Product choice follows route package sales.',balanced:'Sales lead the route ranking; Ads, Trends, seasonal/event context and competitor evidence can change the order. Product choice remains sales-led.',exploratory:'Higher-risk profile: Ads, Trends, events and competitiveness have more influence. A strongly underpriced alternative may become primary only when route sales are low; search interest does not prove travel demand.'};
+   document.getElementById('campaign-profile-note').textContent=notes[profile.value]+' Product options still must pass the same trusted-benchmark and cost-floor safeguards. All eligible routes are re-ranked before selecting the top 20.';
  }
  [o,d,profile].forEach(x=>x.addEventListener('change',render));p.addEventListener('change',()=>{render();renderUpcomingEvents(p.value)});render();renderUpcomingEvents(p.value);
 })();
 </script>'''
     return result
 
+
+def _marketing_plan_payload(campaigns, country_names=None, as_of=None):
+    as_of = as_of or datetime.now().date()
+    month_options = []
+    current_month = as_of.replace(day=1)
+    for offset in range(4):
+        month_index = current_month.month - 1 + offset
+        month = current_month.replace(year=current_month.year + month_index // 12,
+                                      month=month_index % 12 + 1)
+        month_options.append({
+            'key': month.strftime('%Y-%m'),
+            'label': month.strftime('%B %Y'),
+        })
+
+    names = {str(code).upper(): str(name) for code, name in (country_names or {}).items()}
+    routes = {}
+    if not campaigns.empty:
+        for row in campaigns.to_dict('records'):
+            origin = _text(row.get('Origin')).upper()
+            destination = _text(row.get('DestinationISO')).upper()
+            month = _text(row.get('PlanningMonth'))
+            if len(origin) != 2 or len(destination) != 2 or month not in {x['key'] for x in month_options}:
+                continue
+            choices = row.get('ProductChoicesByProfile') or {}
+            balanced = choices.get('balanced') if isinstance(choices, dict) else None
+            product = balanced.get('primary') if isinstance(balanced, dict) else None
+            product = product or row
+            sales_date = _campaign_date(row.get('SalesAsOf'))
+            sales_fresh = bool(
+                sales_date is not None
+                and 0 <= (as_of - sales_date).days <= CAMPAIGN_MAX_SOURCE_AGE_DAYS
+            )
+            raw_profile_scores = row.get('ProfileScores')
+            raw_profile_scores = raw_profile_scores if isinstance(raw_profile_scores, dict) else {}
+            fallback_priority = _campaign_number(row.get('CampaignPriorityScore'))
+            profiles = {}
+            for profile in CAMPAIGN_PROFILE_WEIGHTS:
+                choice = choices.get(profile) if isinstance(choices, dict) else None
+                scenario_product = choice.get('primary') if isinstance(choice, dict) else None
+                scenario_product = scenario_product or product
+                profile_score = _campaign_number(raw_profile_scores.get(profile))
+                profiles[profile] = {
+                    'priority': profile_score if profile_score is not None else fallback_priority,
+                    'plan': _text(scenario_product.get('Plan')) or None,
+                    'duration_days': _campaign_number(scenario_product.get('Days')),
+                    'pack': _text(scenario_product.get('ProductCandidate')) or 'Pack not available',
+                    'pack_sales': _campaign_number(scenario_product.get('SkuSalesUnits')) if sales_fresh else None,
+                    'current_price': _campaign_number(scenario_product.get('CurrentPrice')),
+                    'benchmark_price': _campaign_number(scenario_product.get('BenchmarkPrice')),
+                    'gap_pct': _campaign_number(scenario_product.get('GapPct')),
+                    'currency': _text(scenario_product.get('Currency')),
+                }
+            balanced_profile = profiles['balanced']
+            route = {
+                'origin': origin,
+                'origin_name': _text(row.get('OriginName')) or names.get(origin) or origin,
+                'month': month,
+                'destination': destination,
+                'destination_name': _text(row.get('Country')) or names.get(destination) or destination,
+                'profile_scores': {profile: details['priority'] for profile, details in profiles.items()},
+                'profiles': profiles,
+                'priority': balanced_profile['priority'],
+                'route_sales': _campaign_number(row.get('SalesUnits')) if sales_fresh else None,
+                'plan': balanced_profile['plan'],
+                'duration_days': balanced_profile['duration_days'],
+                'pack_sales': balanced_profile['pack_sales'],
+                'pack': balanced_profile['pack'],
+                'current_price': balanced_profile['current_price'],
+                'benchmark_price': balanced_profile['benchmark_price'],
+                'gap_pct': balanced_profile['gap_pct'],
+                'currency': balanced_profile['currency'],
+            }
+            routes[(origin, month, destination)] = route
+
+    origin_map = {}
+    for route in routes.values():
+        origin_map.setdefault(route['origin'], route['origin_name'])
+    return {
+        'months': month_options,
+        'minimum_priority': CAMPAIGN_MIN_PRIORITY,
+        'origins': [
+            {'code': code, 'name': origin_map[code]}
+            for code in sorted(origin_map, key=lambda value: origin_map[value].casefold())
+        ],
+        'routes': list(routes.values()),
+    }
+
+
+def _marketing_plan_html(campaigns, country_names=None, as_of=None):
+    payload = json.dumps(
+        _marketing_plan_payload(campaigns, country_names, as_of),
+        ensure_ascii=False,
+        allow_nan=False,
+    ).replace('<', '\\u003c').replace('>', '\\u003e').replace('&', '\\u0026')
+    return '''<section class="marketing-plan">
+<h2>Marketing plan · what to sell, when and where</h2>
+    <p>Top rows show destinations and any shared offer. In the bottom summary, each destination lists one line per selected origin with its pack, duration, units sold and competitor gap; enter the shared offer below those lines.</p>
+<div class="marketing-controls card">
+  <label>Recommendation scenario<select id="marketing-profile"><option value="conservative">Sales-led</option><option value="balanced" selected>Balanced</option><option value="exploratory">Risky · demand-led</option></select></label>
+  <div><b>Origin markets</b><div id="marketing-origins" class="marketing-origin-options"></div></div>
+  <div class="marketing-actions"><button type="button" id="marketing-select-all">Select all</button><button type="button" id="marketing-select-none">Clear all</button><button type="button" id="marketing-save-plan">Save plan JSON</button><button type="button" id="marketing-load-plan">Load plan JSON</button><input type="file" id="marketing-plan-file" accept=".json,application/json" hidden><button type="button" id="marketing-export-csv">Download CSV</button><button type="button" id="marketing-print">Print / Save PDF</button></div>
+  <p id="marketing-status" class="note" aria-live="polite"></p>
+</div>
+<div class="table-wrap marketing-table-wrap"><table class="marketing-table"><thead id="marketing-head"></thead><tbody id="marketing-body"></tbody></table></div>
+<p id="marketing-empty" class="empty" hidden>No eligible route recommendations are available for this planning window.</p>
+<p class="note">Offers autosave in this browser. Use Save plan JSON for a portable backup or Load plan JSON to restore it after changing browser or device. CSV and print/PDF are also available.</p>
+</section>
+<script type="application/json" id="marketing-plan-data">''' + payload + '''</script>
+<script>
+(function(){
+ const data=JSON.parse(document.getElementById('marketing-plan-data').textContent);
+ const originBox=document.getElementById('marketing-origins');
+ const head=document.getElementById('marketing-head');
+ const body=document.getElementById('marketing-body');
+ const profileSelect=document.getElementById('marketing-profile');
+ const status=document.getElementById('marketing-status');
+ const empty=document.getElementById('marketing-empty');
+ const profileLabels={conservative:'Sales-led',balanced:'Balanced',exploratory:'Risky · demand-led'};
+ const offerKey=(month,destination)=>month+'|'+destination;
+ const sharedOffers=new Map();
+ const storageKey='tt-market-insights-marketing-plan-v1';
+ try{const saved=JSON.parse(localStorage.getItem(storageKey)||'{}');for(const item of saved.offers||[])if(item.month&&item.destination&&item.offer)sharedOffers.set(offerKey(item.month,item.destination),String(item.offer))}catch(e){}
+ const cell=(tag,className,value)=>{const el=document.createElement(tag);if(className)el.className=className;if(value!==undefined)el.textContent=value;return el};
+ const number=(value,digits=0)=>value===null||value===undefined?'—':Number(value).toLocaleString('en-GB',{minimumFractionDigits:digits,maximumFractionDigits:digits});
+ const selectedOrigins=()=>[...originBox.querySelectorAll('input:checked')].map(input=>input.value);
+ const profileDetails=route=>route.profiles&&route.profiles[profileSelect.value]||route.profiles&&route.profiles.balanced||route;
+ const profilePriority=route=>{const selected=profileDetails(route);return selected.priority??route.priority??-1};
+ const destinationsFor=(origin,month)=>data.routes.filter(r=>r.origin===origin&&r.month===month)
+   .filter(route=>profilePriority(route)>=data.minimum_priority)
+   .sort((a,b)=>profilePriority(b)-profilePriority(a)||(b.route_sales??0)-(a.route_sales??0)||
+     (a.origin+a.destination).localeCompare(b.origin+b.destination)).slice(0,10);
+ data.origins.forEach(origin=>{
+   const label=cell('label','marketing-origin');
+   const input=document.createElement('input');input.type='checkbox';input.value=origin.code;input.checked=true;
+   input.addEventListener('change',render);
+   label.append(input,document.createTextNode(' '+origin.name+' ('+origin.code+')'));
+   originBox.appendChild(label);
+ });
+ function addSharedOfferReference(parent,route){
+   const reference=cell('div','marketing-global-offer');
+   reference.dataset.month=route.month;
+   reference.dataset.destination=route.destination;
+   const value=sharedOffers.get(offerKey(route.month,route.destination))||'';
+   reference.hidden=!value;
+   if(value)reference.textContent='Offer: '+value;
+   parent.appendChild(reference);
+ }
+ function updateSharedOfferReferences(){
+   body.querySelectorAll('.marketing-global-offer').forEach(reference=>{
+     const value=sharedOffers.get(offerKey(reference.dataset.month,reference.dataset.destination))||'';
+     reference.hidden=!value;
+     reference.textContent=value?'Offer: '+value:'';
+   });
+ }
+ function persistOffers(){
+   const offers=[...sharedOffers.entries()].map(([key,offer])=>{const [month,destination]=key.split('|');return {month,destination,offer}});
+   try{localStorage.setItem(storageKey,JSON.stringify({version:1,updated_at:new Date().toISOString(),offers}));status.textContent='Plan autosaved in this browser at '+new Date().toLocaleTimeString()+'.'}
+   catch(e){status.textContent='Browser autosave is unavailable. Use Save plan JSON to keep your changes.'}
+ }
+ function applyOfferPlan(plan){
+   if(!plan||plan.version!==1||!Array.isArray(plan.offers))throw new Error('This is not a supported Marketing Plan JSON file.');
+   sharedOffers.clear();
+   for(const item of plan.offers){if(item&&item.month&&item.destination&&String(item.offer||'').trim())sharedOffers.set(offerKey(item.month,item.destination),String(item.offer).slice(0,120))}
+   persistOffers();renderAggregate();
+ }
+ function addOpportunity(parent,route){
+   const item=cell('div','marketing-opportunity');
+   item.appendChild(cell('b','',route.destination_name+' ('+route.destination+')'));
+   addSharedOfferReference(item,route);
+   parent.appendChild(item);
+ }
+ function renderAggregate(){
+   const row=body.querySelector('.marketing-aggregate');
+   if(!row)return;
+   const origins=new Set(selectedOrigins());
+   data.months.forEach((month,index)=>{
+     const target=row.children[index+1];target.replaceChildren();
+     const groups=new Map();
+     origins.forEach(origin=>destinationsFor(origin,month.key).forEach(route=>{
+       if(!groups.has(route.destination))groups.set(route.destination,{name:route.destination_name});
+     }));
+     [...groups.entries()].sort((a,b)=>a[1].name.localeCompare(b[1].name)).forEach(([code,group])=>{
+       const item=cell('div','marketing-aggregate-item');
+       item.appendChild(cell('b','',group.name+' ('+code+')'));
+       const routeEvidence=data.routes
+         .filter(route=>route.month===month.key&&route.destination===code&&origins.has(route.origin))
+         .sort((a,b)=>a.origin_name.localeCompare(b.origin_name));
+       routeEvidence.forEach(route=>{
+         const details=profileDetails(route);
+         const pack=details.plan||details.pack;
+         const duration=details.plan&&details.duration_days!=null?number(details.duration_days)+' days':'';
+         const sales=details.pack_sales==null?'N/A units sold':number(details.pack_sales)+' units sold';
+         const gap=details.gap_pct==null?'N/A vs competitor benchmark':
+           number(Math.abs(details.gap_pct*100),1)+'% '+(details.gap_pct<0?'below':'above')+' competitor benchmark';
+         const evidence=cell('div','marketing-origin-evidence');
+         evidence.appendChild(document.createTextNode(
+           route.origin_name+' ('+route.origin+'): '+pack+(duration?' · '+duration:'')+' · '+sales+' · '));
+         evidence.appendChild(cell('b','',gap));
+         item.appendChild(evidence);
+       });
+       const shared=cell('input','marketing-offer');
+       const sharedKey=offerKey(month.key,code);
+       shared.type='text';shared.maxLength=120;
+       shared.value=sharedOffers.get(sharedKey)||'';
+       shared.placeholder='Set one shared offer for all origins';
+       shared.setAttribute('aria-label','Shared offer for '+group.name+', '+month.label);
+       shared.dataset.offerKey=sharedKey;
+       shared.addEventListener('input',()=>{
+         if(shared.value.trim())sharedOffers.set(sharedKey,shared.value);
+         else sharedOffers.delete(sharedKey);
+         updateSharedOfferReferences();
+         persistOffers();
+       });
+       item.appendChild(shared);
+       target.appendChild(item);
+     });
+     if(!target.childNodes.length)target.textContent='—';
+   });
+ }
+ function render(){
+   const origins=selectedOrigins();
+   head.replaceChildren();body.replaceChildren();
+   const header=cell('tr');header.appendChild(cell('th','marketing-origin-heading','Origin market'));
+   data.months.forEach(month=>header.appendChild(cell('th','',month.label)));
+   head.appendChild(header);
+   origins.forEach(origin=>{
+     const originData=data.origins.find(item=>item.code===origin);
+     const row=cell('tr','marketing-origin-row');
+     row.appendChild(cell('th','marketing-origin-name',originData.name+' ('+origin+')'));
+     data.months.forEach(month=>{
+       const td=cell('td','marketing-month-cell');
+       const routes=destinationsFor(origin,month.key);
+       if(routes.length)routes.forEach((route,index)=>{const item=cell('div','marketing-ranked-opportunity');item.appendChild(cell('span','marketing-rank',(index+1)+'.'));addOpportunity(item,route);td.appendChild(item)});
+       else td.textContent='No eligible recommendations';
+       row.appendChild(td);
+     });
+     body.appendChild(row);
+   });
+   const aggregate=cell('tr','marketing-aggregate');
+   aggregate.appendChild(cell('th','marketing-origin-name','Unique destinations · selected origins'));
+   data.months.forEach(()=>aggregate.appendChild(cell('td','marketing-month-cell')));
+   body.appendChild(aggregate);
+   empty.hidden=data.routes.length>0;
+   status.textContent=profileLabels[profileSelect.value]+' scenario · '+origins.length+' of '+data.origins.length+' origin markets selected · offers set once per destination and month';
+   renderAggregate();
+ }
+ function csvValue(value){return '"'+String(value??'').replace(/"/g,'""')+'"'}
+ function exportCsv(){
+   const origins=new Set(selectedOrigins()),rows=[['Month','Scenario','Origin ISO','Origin','Destination ISO','Destination','Rank','Route priority','Route sales units','Recommended pack','Pack sales units','Current net price','Trusted competitor benchmark','Gap vs benchmark %','Shared marketing offer']];
+   if(!origins.size){status.textContent='Select at least one origin market before downloading the plan.';return}
+   data.months.forEach(month=>origins.forEach(origin=>destinationsFor(origin,month.key).forEach((route,index)=>{
+     const offer=sharedOffers.get(offerKey(route.month,route.destination))||'';
+     const details=profileDetails(route);
+     rows.push([month.label,profileLabels[profileSelect.value],route.origin,route.origin_name,route.destination,route.destination_name,index+1,profilePriority(route),route.route_sales,details.pack,details.pack_sales,details.current_price,details.benchmark_price,details.gap_pct==null?null:details.gap_pct*100,offer]);
+   })));
+   const blob=new Blob(['\\ufeff'+rows.map(row=>row.map(csvValue).join(',')).join('\\r\\n')],{type:'text/csv;charset=utf-8'});
+   const url=URL.createObjectURL(blob),link=document.createElement('a');link.href=url;link.download='T-Travel-marketing-plan.csv';link.click();setTimeout(()=>URL.revokeObjectURL(url),1000);
+ }
+ document.getElementById('marketing-select-all').addEventListener('click',()=>{originBox.querySelectorAll('input').forEach(input=>input.checked=true);render()});
+ document.getElementById('marketing-select-none').addEventListener('click',()=>{originBox.querySelectorAll('input').forEach(input=>input.checked=false);render()});
+ profileSelect.addEventListener('change',render);
+ document.getElementById('marketing-export-csv').addEventListener('click',exportCsv);
+ document.getElementById('marketing-save-plan').addEventListener('click',async()=>{
+   const offers=[...sharedOffers.entries()].map(([key,offer])=>{const [month,destination]=key.split('|');return {month,destination,offer}});
+   const plan={version:1,updated_at:new Date().toISOString(),offers};
+   const content=JSON.stringify(plan,null,2);
+   if(window.showSaveFilePicker){
+     try{const handle=await window.showSaveFilePicker({suggestedName:'T-Travel-marketing-plan.json',types:[{description:'Marketing Plan JSON',accept:{'application/json':['.json']}}]});const writable=await handle.createWritable();await writable.write(content);await writable.close();status.textContent='Marketing Plan saved to '+handle.name+' ('+offers.length+' offers).';return}
+     catch(error){if(error?.name==='AbortError'){status.textContent='Save cancelled.';return}status.textContent='Save dialog unavailable; downloading the JSON instead.'}
+   }
+   const blob=new Blob([content],{type:'application/json;charset=utf-8'});
+   const url=URL.createObjectURL(blob),link=document.createElement('a');link.href=url;link.download='T-Travel-marketing-plan.json';link.click();setTimeout(()=>URL.revokeObjectURL(url),1000);
+   status.textContent='Marketing Plan JSON downloaded ('+offers.length+' saved offers).';
+ });
+ const planFile=document.getElementById('marketing-plan-file');
+ document.getElementById('marketing-load-plan').addEventListener('click',()=>planFile.click());
+ planFile.addEventListener('change',async()=>{const file=planFile.files?.[0];if(!file)return;try{applyOfferPlan(JSON.parse(await file.text()));status.textContent='Loaded '+sharedOffers.size+' offers from '+file.name+'.'}catch(e){status.textContent='Could not load plan: '+e.message}finally{planFile.value=''}});
+ document.getElementById('marketing-print').addEventListener('click',()=>{document.body.classList.add('marketing-plan-print');window.print();});
+ window.addEventListener('afterprint',()=>document.body.classList.remove('marketing-plan-print'));
+ render();
+})();
+</script>'''
 
 
 def _destination_pricing_html(recommendations, market, country_names=None, as_of=None):
@@ -1404,7 +1935,7 @@ def _destination_pricing_html(recommendations, market, country_names=None, as_of
         allowance='Unlimited · check FUP' if plan=='Unlimited' else money(gb)+' GB'
         room=(price-floor)/price*100 if floor is not None else None
         rows.append(dict(iso=iso,country=names.get(iso) or _text(r.get('Country')) or iso,currency=cur,plan=plan,days=days,status=status,label=label,
-            product=plan+' · '+f'{days:g}'+' days · '+allowance,price=money(price)+' '+cur,benchmark=benchmark,gap=('—' if gap is None else f'{gap*100:+.1f}%'),floor=money(floor)+' '+cur,room=('—' if room is None else money(room)+'%'),action=action,offers=offers))
+            product=plan+' · '+f'{days:g}'+' days · '+allowance,price=money(price)+' '+cur,benchmark=benchmark,gap=('—' if gap is None else f'{gap*100:+.1f}%'),gap_value=gap,current_value=price,benchmark_value=(ref['BestBenchmarkPrice'] if ref else None),floor_value=floor,floor=money(floor)+' '+cur,room=('—' if room is None else money(room)+'%'),action=action,offers=offers))
     data=json.dumps(rows,ensure_ascii=False,allow_nan=False).replace('<','\\u003c')
     return r'''<section class="card" id="destination-pricing"><h2>Pricing by destination</h2>
 <p>Select the country where the eSIM is used. This is a product pricing view, independent of campaign route eligibility.</p>
@@ -1605,7 +2136,12 @@ def _recovered_pricing_views_html(recommendations, market, paths, country_names,
 <script type="application/json" id="pa-data">''' + actions_data + r'''</script>
 <script>(()=>{const d=JSON.parse(document.getElementById('pa-data').textContent),ids=['pa-origin','pa-scope','pa-destination','pa-action','pa-currency','pa-plan','pa-days','pa-position','pa-search'];const el=Object.fromEntries(ids.map(x=>[x,document.getElementById(x)]));const add=(sel,values,label)=>[...new Set(values.filter(Boolean))].sort((a,b)=>String(a).localeCompare(String(b))).forEach(v=>sel.add(new Option(label?label(v):v,v)));add(el['pa-origin'],d.flatMap(r=>Object.keys(r.units_by_origin||{})));add(el['pa-destination'],d.map(r=>r.country+' ('+r.iso+')'),v=>v);el['pa-destination'].querySelectorAll('option').forEach(o=>{if(o.value!=='all')o.value=d.find(r=>r.country+' ('+r.iso+')'===o.value)?.iso||o.value});add(el['pa-action'],d.map(r=>r.action));add(el['pa-plan'],d.map(r=>r.plan));add(el['pa-days'],d.map(r=>r.days));function render(){const origin=el['pa-origin'].value;let rows=d.filter(r=>(el['pa-destination'].value==='all'||r.iso===el['pa-destination'].value)&&(el['pa-currency'].value==='all'||r.currency===el['pa-currency'].value)&&(el['pa-plan'].value==='all'||r.plan===el['pa-plan'].value)&&(el['pa-days'].value==='all'||String(r.days)===el['pa-days'].value)&&(el['pa-action'].value==='all'||r.action===el['pa-action'].value)&&(el['pa-position'].value==='all'||r.position===el['pa-position'].value));rows=rows.map(r=>({...r,shownUnits:origin==='all'?r.units:(r.units_by_origin||{})[origin]||0}));if(el['pa-scope'].value==='sold')rows=rows.filter(r=>r.units>0);if(el['pa-scope'].value==='products')rows=rows.filter(r=>r.shownUnits>0);const q=el['pa-search'].value.toLowerCase();if(q)rows=rows.filter(r=>(r.country+' '+r.iso+' '+r.plan+' '+r.action+' '+(r.offers||[]).join(' ')).toLowerCase().includes(q));document.getElementById('pa-summary').textContent=rows.length+' products shown · '+rows.filter(r=>r.status==='competitive').length+' competitive · '+rows.filter(r=>r.status==='attention').length+' need attention · '+rows.filter(r=>r.status==='unknown').length+' insufficient evidence';const b=document.getElementById('pa-body');b.replaceChildren();rows.forEach(r=>{const tr=document.createElement('tr');const vals=[r.country+' ('+r.iso+') · '+r.plan+' · '+r.days+' days',r.currency,origin==='all'?r.units:r.shownUnits,r.price,r.benchmark,r.position,r.action,(r.offers||[]).join(' | ')||'No comparable offers'];vals.forEach((v,i)=>{const td=document.createElement('td');td.textContent=v==null?'—':v;if(i===5)td.className=r.status==='competitive'?'up':r.status==='attention'?'down':'neutral';tr.append(td)});b.append(tr)});if(!rows.length){const tr=document.createElement('tr'),td=document.createElement('td');td.colSpan=8;td.textContent='No products match these filters.';tr.append(td);b.append(tr)}}ids.slice(0,-1).forEach(x=>el[x].addEventListener('change',render));el['pa-search'].addEventListener('input',render);render()})();</script>
 '''
-    return _sales_evolution_html(_sales_evolution_payload(country_names, as_of=as_of)) + views_html
+    try:
+        from pricing_focus import render_pricing_focus
+    except ImportError:
+        from automation.pricing_focus import render_pricing_focus
+    focus_html = render_pricing_focus(actions, country_names, as_of)
+    return focus_html + _sales_evolution_html(_sales_evolution_payload(country_names, as_of=as_of)) + views_html
 
 
 def collect_market_changes(paths: PipelineFiles = FILES) -> pd.DataFrame:
@@ -3088,6 +3624,7 @@ def generate_market_insights(
                                                  upcoming_events=upcoming_events,
                                                  weekly_research_html=weekly_research_html)
     campaign_briefs_html += '<details class="card"><summary>Destination coverage overview · 60 days</summary>'+overview_html(coverage,country_name_map)+'</details>'
+    marketing_plan_html = _marketing_plan_html(campaign_products, country_name_map, planning_as_of)
     recovered_pricing_views_html = _recovered_pricing_views_html(
         recs, trusted_market, paths, country_name_map, planning_as_of
     )
@@ -3213,6 +3750,7 @@ section{margin-top:18px}h2{font-size:18px;margin:0 0 10px}h3{font-size:15px;marg
 [hidden]{display:none!important}.campaign-section{max-width:1280px;margin:auto}.campaign-controls{display:flex;gap:15px;align-items:end;flex-wrap:wrap;padding:18px;background:white;border-radius:12px}.campaign-controls label{display:grid;gap:6px}.campaign-card{background:white;border:1px solid #ddd;border-top:4px solid #e20074;border-radius:12px;padding:24px;margin:22px 0}.campaign-head{display:flex;justify-content:space-between;gap:20px;font-size:22px}.campaign-score{color:#e20074;font-size:30px;font-weight:700;text-align:right}.campaign-score small{display:block;font-size:11px;color:#667}.campaign-product{font-size:20px;margin:18px 0}.campaign-grid{display:grid;grid-template-columns:1fr 1fr;gap:28px}.campaign-card p,.campaign-card li{line-height:1.6}.campaign-card summary,.market-diagnostics>summary,.campaign-method>summary{cursor:pointer;font-weight:600;padding:15px 0}.campaign-event{padding:12px;border-bottom:1px solid #eee}.campaign-card button,.campaign-controls button{padding:10px 16px;border-radius:7px;border:1px solid #e20074;background:white;cursor:pointer}.market-diagnostics{margin-top:32px}.campaign-method{background:#f8f1f5;padding:10px 20px;border-radius:12px}@media(max-width:750px){.campaign-grid{grid-template-columns:1fr}.campaign-head{font-size:18px}}
 
 .campaign-controls{border:1px solid #e7dfe4;box-shadow:0 4px 18px #29102108;gap:14px;padding:20px}
+.campaign-alternative{background:#fff8fc;border-left:3px solid #e20074;padding:10px 14px;margin:6px 0 12px;border-radius:4px}.campaign-product-evidence{color:#48515a;font-size:13px}.campaign-product-evidence>summary{cursor:pointer;color:#667;padding:6px 0}.campaign-product-variant .campaign-product{margin-bottom:8px}
 .upcoming-events{background:#fff;border:1px solid #eadde5;border-left:4px solid #e20074;border-radius:12px;padding:18px 22px;margin:16px 0 20px}.upcoming-events h3{margin:0 0 4px}.upcoming-event{padding:12px 0;border-top:1px solid #eee;line-height:1.5}.upcoming-event-title{display:flex;justify-content:space-between;align-items:start;gap:12px}.upcoming-event-audience{font-size:12px;color:#626b75;margin:5px 0}
 .weekly-highlights{background:#fff;border:1px solid #eadde5;border-left:4px solid #6b4eff;border-radius:12px;padding:18px 22px;margin:16px 0 20px}.weekly-highlights h3{margin:0 0 4px}.weekly-highlight-summary{font-size:15px}.weekly-highlight-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:10px}.weekly-highlight{border-top:1px solid #eee;padding:12px 4px}.weekly-highlight h4{margin:0 0 6px;font-size:16px}.weekly-highlight p{margin:5px 0;line-height:1.5}.weekly-highlight-meta{font-size:12px;color:#626b75}
 .campaign-controls label{font-size:12px;font-weight:650;color:#666;letter-spacing:.02em;flex:1 1 165px}
@@ -3221,14 +3759,26 @@ section{margin-top:18px}h2{font-size:18px;margin:0 0 10px}h3{font-size:15px;marg
 .campaign-controls select:focus-visible{outline:2px solid #e20074;outline-offset:2px;box-shadow:0 0 0 4px #e2007414}
 .campaign-controls select#campaign-profile{border-color:#e20074;background-color:#fff4fa;font-weight:650}
 .campaign-controls option{background:white;color:#222}
-
+.marketing-plan{max-width:1480px;margin:auto}.marketing-controls{display:flex;align-items:flex-start;justify-content:space-between;gap:12px;margin:10px 0;padding:10px 12px}.marketing-origin-options{display:flex;flex-wrap:wrap;gap:5px 10px;margin-top:5px}.marketing-origin{font-weight:400;white-space:nowrap}.marketing-actions{display:flex;flex-wrap:wrap;gap:6px}.marketing-actions button{padding:6px 9px;border:1px solid var(--magenta);border-radius:6px;background:white;color:var(--text);cursor:pointer;font-size:11px}.marketing-actions button:hover{background:#fff4fa}.marketing-controls .note{flex-basis:100%;margin:0}.marketing-table-wrap{max-height:none}.marketing-table{table-layout:fixed;min-width:1040px;font-size:11px}.marketing-table th:first-child,.marketing-table td:first-child{width:12%;white-space:normal}.marketing-table th:not(:first-child),.marketing-table td:not(:first-child){width:22%;padding:4px;white-space:normal;vertical-align:top}.marketing-table thead th{z-index:4}.marketing-table thead th:first-child{z-index:5}.marketing-origin-heading,.marketing-origin-name{font-weight:700}.marketing-origin-name{position:sticky;left:0;top:38px;z-index:3;border-left:4px solid var(--magenta);background:#fff0f7}.marketing-origin-row:nth-child(even)>td{background:#f0f4f8}.marketing-origin-row:nth-child(even)>.marketing-origin-name{background:#e2eaf2}.marketing-origin-row:nth-child(odd)>td{background:#fff}.marketing-month-cell{vertical-align:top}.marketing-opportunity{padding:3px 0;border-bottom:1px solid #dfe5ea;line-height:1.2;break-inside:avoid}.marketing-rank{color:var(--magenta);font-weight:700}.marketing-detail{margin:1px 0;color:var(--muted);font-size:10px;line-height:1.2;white-space:normal}.marketing-offer{width:100%;min-width:120px;margin-top:2px;padding:3px 5px;border:1px solid #d7d0d5;border-radius:5px;font:inherit;font-size:10px}.marketing-aggregate{border-top:3px solid var(--magenta);background:#fff8fc}.marketing-aggregate-item{padding:4px 0;border-bottom:1px solid #eee;white-space:normal}.marketing-plan-print #campaign-panel,.marketing-plan-print #pricing-panel{display:none!important}.marketing-plan-print #marketing-panel{display:block!important}
+@media print{@page{size:landscape;margin:8mm}body{background:white;font-size:7pt;-webkit-print-color-adjust:exact;print-color-adjust:exact}.report-tabs,.marketing-actions,.marketing-controls,.marketing-plan>p.note{display:none!important}main{max-width:none;padding:0}header{padding:6px 10px;border-bottom-width:2px}header h1{font-size:15px}.table-wrap,.marketing-table-wrap{max-height:none;overflow:visible;border:0}.marketing-table{min-width:0;font-size:6.5pt;table-layout:fixed}.marketing-table th:first-child,.marketing-table td:first-child{width:12%}.marketing-table th:not(:first-child),.marketing-table td:not(:first-child){width:22%;padding:2px;white-space:normal}.marketing-table thead{display:table-header-group}.marketing-origin-name{position:static;border-left-width:3px}.marketing-origin-row:nth-child(even)>td{background:#f0f4f8!important}.marketing-origin-row:nth-child(even)>.marketing-origin-name{background:#e2eaf2!important}.marketing-origin-row:nth-child(odd)>td{background:white!important}.marketing-opportunity,.marketing-aggregate-item{padding:2px 0;break-inside:avoid;page-break-inside:avoid}.marketing-detail,.marketing-offer{font-size:6pt}.marketing-offer{border:0;padding:1px 0}.marketing-plan-print #campaign-panel,.marketing-plan-print #pricing-panel{display:none!important}}
+.marketing-ranked-opportunity{display:grid;grid-template-columns:16px minmax(0,1fr);gap:3px;align-items:start}.marketing-rank{text-align:right;padding-top:1px}
+@media print{.marketing-ranked-opportunity{grid-template-columns:12px minmax(0,1fr);gap:2px}.marketing-opportunity{padding:1px 0;line-height:1}.marketing-detail{margin:0;line-height:1}.marketing-offer{font-size:5.5pt;line-height:1;padding:0}}
+@media screen{.marketing-table{font-size:10px}.marketing-opportunity{padding:1px 0;line-height:1.1}.marketing-detail{margin:0;font-size:9px;line-height:1.1}.marketing-offer{margin-top:1px;padding:1px 4px;font-size:9px;line-height:1.1}}
+.marketing-global-offer{color:var(--magenta);font-weight:700;white-space:normal}
+.marketing-origin-evidence{margin:1px 0;color:var(--muted);font-size:10px;line-height:1.2;white-space:normal}
+@media print{.marketing-origin-evidence{margin:0;font-size:6pt;line-height:1}}
+@media screen{.marketing-origin-evidence{font-size:9px;line-height:1.1}}
+.marketing-controls label{flex:0 0 165px;font-size:11px;font-weight:650;color:var(--muted)}
+.marketing-controls select{display:block;width:100%;margin-top:5px;padding:5px 8px;border:1px solid #d7d0d5;border-radius:5px;background:white;color:var(--text);font:inherit}
+.marketing-origin-row:nth-child(odd)>td{border-top:1px solid #e4e9ef}.marketing-origin-row:nth-child(even)>td{border-top:2px solid #c5d0dc;border-bottom:1px solid #c5d0dc}
 </style>
 </head>
 <body>
 <header><h1>T-Travel Market Insights <span class="version">$dashboard_version</span></h1><div class="sub">Generated $generated · trusted SQLite market history · own prices from pricing database, effective $pricing_as_of</div></header>
 <main>
-<nav class="report-tabs" aria-label="Report sections"><button type="button" id="campaign-tab" aria-controls="campaign-panel" aria-pressed="true">Campaign opportunities</button><button type="button" id="pricing-tab" aria-controls="pricing-panel" aria-pressed="false">Pricing &amp; competitiveness</button></nav>
+<nav class="report-tabs" aria-label="Report sections"><button type="button" id="campaign-tab" aria-controls="campaign-panel" aria-pressed="true">Campaign opportunities</button><button type="button" id="marketing-tab" aria-controls="marketing-panel" aria-pressed="false">Marketing plan</button><button type="button" id="pricing-tab" aria-controls="pricing-panel" aria-pressed="false">Pricing &amp; competitiveness</button></nav>
 <section id="campaign-panel" aria-labelledby="campaign-tab">$campaign_briefs_html</section>
+<section id="marketing-panel" aria-labelledby="marketing-tab" hidden>$marketing_plan_html</section>
 <section id="pricing-panel" aria-labelledby="pricing-tab" hidden>
 <h2>Market overview and price movements</h2>
 <div class="toolbar card"><label for="windowSelect">Market trend window</label><select id="windowSelect"></select><span class="note" style="margin:0">Market movements follow this window. Pricing actions use the latest trusted snapshot.</span></div>
@@ -3252,7 +3802,7 @@ $recovered_pricing_views_html
 </main>
 <script id="dashboardData" type="application/json">$dashboard_json</script>
 <script>
-document.querySelectorAll('.report-tabs button').forEach(b=>b.addEventListener('click',()=>{const pricing=b.id==='pricing-tab';document.getElementById('campaign-panel').hidden=pricing;document.getElementById('pricing-panel').hidden=!pricing;document.getElementById('campaign-tab').setAttribute('aria-pressed',String(!pricing));document.getElementById('pricing-tab').setAttribute('aria-pressed',String(pricing));}));
+document.querySelectorAll('.report-tabs button').forEach(b=>b.addEventListener('click',()=>{document.querySelectorAll('.report-tabs button').forEach(button=>{const selected=button===b;document.getElementById(button.getAttribute('aria-controls')).hidden=!selected;button.setAttribute('aria-pressed',String(selected));});}));
 const dashboard=JSON.parse(document.getElementById('dashboardData').textContent);const windows=dashboard.windows||{};const selector=document.getElementById('windowSelect');
 function pct(v,d=1){if(v===null||v===undefined||!isFinite(Number(v)))return '—';return (Number(v)*100).toFixed(d)+'%'}function n(v){if(v===null||v===undefined||v==='')return '—';const x=Number(v);return isFinite(x)?x.toLocaleString(undefined,{maximumFractionDigits:2}):String(v)}function esc(s){return String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]))}
 Object.entries(windows).forEach(([key,w])=>{const o=document.createElement('option');o.value=key;o.textContent=w.label;selector.appendChild(o)});selector.value='$default_key';
@@ -3301,6 +3851,7 @@ function filterTable(id,q){q=q.toLowerCase();document.querySelectorAll('#'+id+' 
         destination_pricing_html=_destination_pricing_html(recs, trusted_market, country_name_map),
         recovered_pricing_views_html=recovered_pricing_views_html,
         campaign_briefs_html=campaign_briefs_html,
+        marketing_plan_html=marketing_plan_html,
         generated=escape(generated), pricing_as_of=pricing_as_of.isoformat(), dashboard_version=escape(DASHBOARD_VERSION), direction_cls=direction_cls,
         direction_word=escape(direction_word.title()), default_trimmed_mean=_fmt_pct(default_trimmed_mean), default_median=_fmt_pct(default_median),
         default_mover_trimmed_mean=_fmt_pct(default_mover_trimmed_mean), default_mover_median=_fmt_pct(default_mover_median), mover_cls=mover_cls,

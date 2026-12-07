@@ -1,15 +1,13 @@
 from __future__ import annotations
 
 import json
-import copy
-import time
-from concurrent.futures import ThreadPoolExecutor
 import re
 from pathlib import Path
 import pandas as pd
 from datetime import date, datetime, timedelta
+import config as pricing_config
 
-from PySide6.QtCore import QDate, Qt, QTimer, QUrl
+from PySide6.QtCore import QDate, Qt, QTimer, QUrl, QEvent
 from PySide6.QtGui import QBrush, QDesktopServices, QFont, QPen, QColor, QShortcut, QKeySequence
 from PySide6.QtWidgets import (
     QApplication,
@@ -40,6 +38,11 @@ from PySide6.QtWidgets import (
     QScrollArea,
     QToolBar,
     QToolButton,
+    QTableWidget,
+    QTableWidgetItem,
+    QHeaderView,
+    QTabWidget,
+    QToolTip,
     QVBoxLayout,
     QWidget,
 )
@@ -88,19 +91,20 @@ except ModuleNotFoundError as exc:
     from promo_planner.store import PromoStore
     from promo_planner.timeline_labels import campaign_transition, today_campaign_transition, campaign_presentation, campaign_context_ids, key_date_read_only
 try:
-    from partner_export_pack import build_partner_price_pack
+    from partner_export_pack import build_partner_price_pack, build_currency_refresh_pack
 except ImportError:
-    from automation.partner_export_pack import build_partner_price_pack
+    from automation.partner_export_pack import build_partner_price_pack, build_currency_refresh_pack
 try:
     from plan_labels import display_plan_label, partner_display_plan_label
 except ImportError:
     from automation.plan_labels import display_plan_label, partner_display_plan_label
 try:
-    from official_fx import get_official_eur_usd
+    from official_fx import get_official_eur_usd, get_frankfurter_ecb_rate
 except ImportError:
-    from automation.official_fx import get_official_eur_usd
+    from automation.official_fx import get_official_eur_usd, get_frankfurter_ecb_rate
 from currency_support import (
     CURRENCIES,
+    PARTNER_CURRENCIES,
     DEFAULT_CURRENCY,
     LINKED_USD_MODE,
     find_currency_file,
@@ -146,6 +150,7 @@ class MainWindow(QMainWindow):
         super().__init__()
         self.setWindowTitle(("DEV ? " if (BASE_DIR / "outputs" / ".development_workspace").exists() else "") + "T-Travel Pricing & Campaigns")
         self.resize(1620, 960)
+        QApplication.instance().installEventFilter(self)
 
         self.state = EditorState()
         self.timeline = PricingTimeline(FILES.work_dir / "promo_planner" / "promo_schedule.db")
@@ -154,13 +159,8 @@ class MainWindow(QMainWindow):
         )
         self.current_drag_mode = "inflate"
         self.mode_buttons: dict[str, QToolButton] = {}
-        self.autosave_dirty = False
-        self.autosave_in_progress = False
-        self._save_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="pricing-save")
-        self._save_future = None
-        self._edit_revision = 0
-        self._last_edit_at = 0.0
-        self._dirty_since = 0.0
+        self.unsaved_edits = False
+        self._drag_redraw_pending = False
         self._manual_pricebook_df = pd.DataFrame()
         self._manual_pricebook_path: Path | None = None
         self._active_key_date: str | None = None
@@ -170,13 +170,12 @@ class MainWindow(QMainWindow):
         self._switching_price_view = False
         self._promotion_review_summary = None
         self._promotion_review_key = None
+        self.partner_currency_rates = self._load_partner_currency_rates()
+        self.cost_floor_settings_path = FILES.work_dir / "cost_floor_settings.json"
+        self._load_cost_floor_settings()
         self._build_ui()
         self.statusBar().showMessage("Opening editor...")
         QTimer.singleShot(100, self.try_auto_load)
-        self.autosave_timer = QTimer(self)
-        self.autosave_timer.timeout.connect(self.autosave)
-        self.autosave_timer.start(1000)  # Poll worker; save after idle, never during a drag.
-
         self.save_shortcut = QShortcut(QKeySequence.Save, self)
         self.save_shortcut.activated.connect(self.quick_save)
         self.currency_shortcut = QShortcut(QKeySequence("Ctrl+E"), self)
@@ -185,6 +184,7 @@ class MainWindow(QMainWindow):
         self.currency_letter_shortcut = QShortcut(QKeySequence("C"), self)
         self.currency_letter_shortcut.setContext(Qt.ApplicationShortcut)
         self.currency_letter_shortcut.activated.connect(self.toggle_active_currency)
+
         self.toggle_price_labels_shortcut = QShortcut(QKeySequence("Q"), self)
         self.toggle_price_labels_shortcut.setContext(Qt.ApplicationShortcut)
         self.toggle_price_labels_shortcut.activated.connect(self.toggle_canvas_price_labels)
@@ -199,16 +199,242 @@ class MainWindow(QMainWindow):
         self.reset_package_shortcut.activated.connect(self.reset_current_package_to_loaded)
         self.clear_busy_cursor()
 
+    def eventFilter(self, watched, event):
+        if event.type() == QEvent.ToolTip:
+            QToolTip.hideText()
+            return True
+        return super().eventFilter(watched, event)
+
+    @property
+    def partner_currency_settings_path(self) -> Path:
+        return FILES.work_dir / "partner_currency_rates.json"
+
+    def _load_cost_floor_settings(self) -> None:
+        try:
+            data = json.loads(self.cost_floor_settings_path.read_text(encoding="utf-8"))
+            raw = data.get("vat_adjustment_overrides", {}) if isinstance(data, dict) else {}
+            self.state.vat_adjustment_overrides = {
+                str(code).strip().upper(): max(0.0, min(1.0, float(value)))
+                for code, value in raw.items()
+                if str(code).strip()
+            }
+            if isinstance(data, dict) and "vat_adjustment_share" in data:
+                self.state.vat_adjustment_share = max(0.0, min(1.0, float(data["vat_adjustment_share"])))
+            utilization_overrides = data.get("utilization_overrides", {}) if isinstance(data, dict) else {}
+            self.state.utilization_overrides = {
+                str(code).strip().upper(): max(0.0, min(1.0, float(value)))
+                for code, value in utilization_overrides.items() if str(code).strip()
+            }
+            if isinstance(data, dict) and "utilization_rate" in data:
+                self.state.utilization_rate = max(0.0, min(1.0, float(data["utilization_rate"])))
+        except Exception:
+            self.state.vat_adjustment_overrides = {}
+            self.state.utilization_overrides = {}
+
+    def _save_cost_floor_settings(self) -> None:
+        self.cost_floor_settings_path.parent.mkdir(parents=True, exist_ok=True)
+        self.cost_floor_settings_path.write_text(
+            json.dumps({"vat_adjustment_overrides": self.state.vat_adjustment_overrides,
+                        "vat_adjustment_share": self.state.vat_adjustment_share,
+                        "utilization_overrides": self.state.utilization_overrides,
+                        "utilization_rate": self.state.utilization_rate}, indent=2),
+            encoding="utf-8",
+        )
+
+    def _set_global_vat_rate(self, percent: float) -> None:
+        percent = max(0.0, min(100.0, float(percent)))
+        pricing_config.VAT = percent / 100.0
+        config_path = Path(__file__).resolve().parents[1] / "config.py"
+        source = config_path.read_text(encoding="utf-8")
+        updated, count = re.subn(r"(?m)^VAT\s*=\s*[-+]?\d*\.?\d+\s*$", f"VAT = {pricing_config.VAT:.8g}", source, count=1)
+        if count != 1:
+            raise ValueError(f"Could not find the VAT setting in {config_path}")
+        config_path.write_text(updated, encoding="utf-8")
+        self.state._refresh_all_display_prices()
+        self.refresh_canvas()
+
+    def _set_global_utilization_rate(self, percent: float) -> None:
+        rate = max(0.0, min(100.0, float(percent))) / 100.0
+        self.state.utilization_rate = rate
+        pricing_config.UTILIZATION_OF_GB_IN_PRACTICE = rate
+        config_path = Path(__file__).resolve().parents[1] / "config.py"
+        source = config_path.read_text(encoding="utf-8")
+        updated, count = re.subn(
+            r"(?m)^UTILIZATION_OF_GB_IN_PRACTICE\s*=\s*[-+]?\d*\.?\d+\s*$",
+            f"UTILIZATION_OF_GB_IN_PRACTICE = {rate:.8g}", source, count=1,
+        )
+        if count != 1:
+            raise ValueError(f"Could not find the utilization setting in {config_path}")
+        config_path.write_text(updated, encoding="utf-8")
+        self._save_cost_floor_settings()
+        self.state._refresh_all_display_prices()
+        self.refresh_canvas()
+
+    def _set_destination_utilization_override_enabled(self, enabled: bool) -> None:
+        destination = str(self.state.selected_country or "").strip().upper()
+        if not destination:
+            return
+        if enabled:
+            self.state.utilization_overrides[destination] = self.state.utilization_rate
+        else:
+            self.state.utilization_overrides.pop(destination, None)
+        self._save_cost_floor_settings()
+        self.state._refresh_all_display_prices()
+        self.refresh_canvas()
+
+    def _set_utilization_rate(self, percent: float) -> None:
+        rate = max(0.0, min(100.0, float(percent))) / 100.0
+        destination = str(self.state.selected_country or "").strip().upper()
+        if destination and self.utilization_override_checkbox.isChecked():
+            self.state.utilization_overrides[destination] = rate
+        else:
+            self.state.utilization_rate = rate
+            pricing_config.UTILIZATION_OF_GB_IN_PRACTICE = rate
+            config_path = Path(__file__).resolve().parents[1] / "config.py"
+            source = config_path.read_text(encoding="utf-8")
+            updated, count = re.subn(
+                r"(?m)^UTILIZATION_OF_GB_IN_PRACTICE\s*=\s*[-+]?\d*\.?\d+\s*$",
+                f"UTILIZATION_OF_GB_IN_PRACTICE = {rate:.8g}", source, count=1,
+            )
+            if count != 1:
+                raise ValueError(f"Could not find the utilization setting in {config_path}")
+            config_path.write_text(updated, encoding="utf-8")
+        self._save_cost_floor_settings()
+        self.state._refresh_all_display_prices()
+        self.refresh_canvas()
+
+    def _set_vat_adjustment_share(self, percent: float) -> None:
+        share = max(0.0, min(1.0, float(percent) / 100.0))
+        destination = str(self.state.selected_country or "").strip().upper()
+        if destination and self.vat_override_checkbox.isChecked():
+            self.state.vat_adjustment_overrides[destination] = share
+        else:
+            self.state.vat_adjustment_share = share
+            self.vat_destination_adjustment_spin.blockSignals(True)
+            self.vat_destination_adjustment_spin.setValue(share * 100)
+            self.vat_destination_adjustment_spin.blockSignals(False)
+        self._save_cost_floor_settings()
+        self.state._refresh_all_display_prices()
+        self.refresh_canvas()
+
+    def _set_destination_vat_override_enabled(self, enabled: bool) -> None:
+        destination = str(self.state.selected_country or "").strip().upper()
+        if not destination:
+            return
+        if enabled:
+            self.state.vat_adjustment_overrides[destination] = self.state.vat_adjustment_share
+        else:
+            self.state.vat_adjustment_overrides.pop(destination, None)
+        self._save_cost_floor_settings()
+        self.state._refresh_all_display_prices()
+        self.refresh_canvas()
+
+    def _load_partner_currency_rates(self) -> dict[str, dict[str, float]]:
+        try:
+            data = json.loads(self.partner_currency_settings_path.read_text(encoding="utf-8"))
+            loaded = {str(code).upper(): {"ecb_rate": float(item.get("ecb_rate", 0)),
+                                       "date": str(item.get("date", "")), "use_rate": float(item.get("use_rate", 0))}
+                    for code, item in data.items() if isinstance(item, dict)}
+            return loaded or {code: {"ecb_rate": 0, "date": "", "use_rate": 0} for code in PARTNER_CURRENCIES}
+        except Exception:
+            return {code: {"ecb_rate": 0, "date": "", "use_rate": 0} for code in PARTNER_CURRENCIES}
+
+    def _refresh_partner_currency_table(self) -> None:
+        if not hasattr(self, "partner_currency_table"):
+            return
+        table = self.partner_currency_table
+        table.blockSignals(True)
+        table.setRowCount(len(self.partner_currency_rates))
+        for row, (currency, values) in enumerate(sorted(self.partner_currency_rates.items())):
+            ecb = float(values.get("ecb_rate", 0))
+            use = float(values.get("use_rate", 0))
+            cells = [QTableWidgetItem(currency), QTableWidgetItem(f"{ecb:.6f}" if ecb else "Unavailable"),
+                     QTableWidgetItem(str(values.get("date", ""))),
+                     QTableWidgetItem(f"{ecb * 1.05:.6f}" if ecb else "Unavailable"),
+                     QTableWidgetItem(f"{use:.6f}" if use else "")]
+            for col, item in enumerate(cells):
+                table.setItem(row, col, item)
+            cells[0].setFlags(cells[0].flags() & ~Qt.ItemIsEditable)
+            cells[1].setFlags(cells[1].flags() & ~Qt.ItemIsEditable)
+            for index in (2, 3):
+                cells[index].setFlags(cells[index].flags() & ~Qt.ItemIsEditable)
+        table.blockSignals(False)
+
+    def _persist_partner_currency_table(self, *_args) -> None:
+        table = self.partner_currency_table
+        updated = {}
+        for row in range(table.rowCount()):
+            code = table.item(row, 0).text().strip().upper()
+            old = self.partner_currency_rates.get(code, {})
+            try:
+                use_rate = float(table.item(row, 4).text().replace(",", "."))
+            except (ValueError, AttributeError):
+                use_rate = float(old.get("use_rate", 0))
+            updated[code] = {"ecb_rate": float(old.get("ecb_rate", 0)), "date": str(old.get("date", "")), "use_rate": use_rate}
+        self.partner_currency_rates = updated
+        path = self.partner_currency_settings_path
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(updated, indent=2), encoding="utf-8")
+
+    def _add_partner_currency(self) -> None:
+        code, accepted = QInputDialog.getText(self, "Add partner currency", "Currency code (for example GBP):")
+        code = code.strip().upper()
+        if not accepted or not code:
+            return
+        if len(code) != 3 or not code.isalpha():
+            QMessageBox.warning(self, "Add partner currency", "Enter a three-letter currency code.")
+            return
+        if code in self.partner_currency_rates:
+            self.currency_tabs.setCurrentIndex(1)
+            return
+        try:
+            official = get_frankfurter_ecb_rate(
+                code, "USD", FILES.diagnostics_dir / "fx_rates" / f"frankfurter_ecb_{code.lower()}_usd.json"
+            )
+            ecb_rate = float(1.0 / float(official.rate))
+        except Exception as exc:
+            QMessageBox.warning(self, "ECB reference rate unavailable", str(exc))
+            ecb_rate = 0
+        self.partner_currency_rates[code] = {
+            "ecb_rate": float(ecb_rate),
+            "date": official.date if ecb_rate else "",
+            "use_rate": float(ecb_rate * 1.05) if ecb_rate else 0.0,
+        }
+        self._refresh_partner_currency_table()
+        self._persist_partner_currency_table()
+
+    def _refresh_partner_currency_rates(self) -> None:
+        for code, old in self.partner_currency_rates.items():
+            try:
+                rate = get_frankfurter_ecb_rate(
+                    code, "USD", FILES.diagnostics_dir / "fx_rates" / f"frankfurter_ecb_{code.lower()}_usd.json"
+                )
+                old["ecb_rate"] = 1.0 / rate.rate
+                old["date"] = rate.date
+                if not old.get("use_rate"):
+                    old["use_rate"] = (1.0 / rate.rate) * 1.05
+            except Exception as exc:
+                self.statusBar().showMessage(f"{code} ECB reference rate unavailable: {exc}", 10000)
+        self._refresh_partner_currency_table()
+        self._persist_partner_currency_table()
+
+    def _remove_partner_currency(self) -> None:
+        row = self.partner_currency_table.currentRow()
+        if row < 0:
+            return
+        item = self.partner_currency_table.item(row, 0)
+        if item is None:
+            return
+        self.partner_currency_rates.pop(item.text().strip().upper(), None)
+        self._refresh_partner_currency_table()
+        self._persist_partner_currency_table()
+
     def mark_dirty(self) -> None:
-        was_dirty = self.autosave_dirty
+        was_dirty = self.unsaved_edits
         self._promotion_review_summary = None
         if not was_dirty and hasattr(self, "campaign_preview_btn"):
             self._refresh_campaign_review_status()
-        self.autosave_dirty = bool(self._active_key_date)
-        self._edit_revision = getattr(self, "_edit_revision", 0) + 1
-        self._last_edit_at = time.monotonic()
-        if not was_dirty:
-            self._dirty_since = self._last_edit_at
+        self.unsaved_edits = bool(self._active_key_date)
 
     def _build_ui(self):
         root = QWidget()
@@ -239,6 +465,33 @@ class MainWindow(QMainWindow):
 
         self.country_combo = QComboBox()
         self.country_combo.currentTextChanged.connect(self.on_country_changed)
+        self.vat_rate_spin = QDoubleSpinBox()
+        self.vat_rate_spin.setRange(0, 100)
+        self.vat_rate_spin.setDecimals(2)
+        self.vat_rate_spin.setSuffix("% VAT")
+        self.vat_rate_spin.setValue(float(pricing_config.VAT) * 100)
+        self.vat_rate_spin.setToolTip("Global VAT rate linked to automation/config.py VAT.")
+        self.vat_rate_spin.valueChanged.connect(self._set_global_vat_rate)
+        self.vat_override_checkbox = QCheckBox("Override for destination")
+        self.vat_override_checkbox.setToolTip("Unchecked: the percentage applies globally. Checked: the percentage applies only to the selected country or region.")
+        self.vat_override_checkbox.toggled.connect(self._set_destination_vat_override_enabled)
+        self.vat_destination_adjustment_spin = QDoubleSpinBox()
+        self.vat_destination_adjustment_spin.setRange(0, 100)
+        self.vat_destination_adjustment_spin.setDecimals(1)
+        self.vat_destination_adjustment_spin.setSuffix("%")
+        self.vat_destination_adjustment_spin.setAccessibleName("Destination VAT adjustment percentage")
+        self.vat_destination_adjustment_spin.setToolTip("Unchecked: edits the global adjustment. Checked: edits only this destination. Set to 0% for no VAT uplift.")
+        self.vat_destination_adjustment_spin.valueChanged.connect(self._set_vat_adjustment_share)
+        self.utilization_override_checkbox = QCheckBox("Override utilization for destination")
+        self.utilization_override_checkbox.setToolTip("Unchecked: utilization applies globally. Checked: utilization applies only to the selected country or region.")
+        self.utilization_override_checkbox.toggled.connect(self._set_destination_utilization_override_enabled)
+        self.utilization_spin = QDoubleSpinBox()
+        self.utilization_spin.setRange(0, 100)
+        self.utilization_spin.setDecimals(1)
+        self.utilization_spin.setSuffix("% utilization")
+        self.utilization_spin.setValue(self.state.utilization_rate * 100)
+        self.utilization_spin.setToolTip("Unchecked: edits global utilization. Checked: edits only the selected destination.")
+        self.utilization_spin.valueChanged.connect(self._set_utilization_rate)
 
         self.impact_label = QLabel("—")
         self.total_impact_label = QLabel("—")
@@ -264,7 +517,7 @@ class MainWindow(QMainWindow):
         self.key_date_combo = QComboBox()
         self.key_date_combo.addItem("Today / current prices", "")
         self.key_date_combo.setEnabled(False)
-        self.key_date_combo.setMinimumWidth(300)
+        self.key_date_combo.setMinimumWidth(240)
         self.key_date_combo.setToolTip("Choose current prices or a scheduled campaign or price-change date.")
         self.key_date_combo.setStyleSheet(
             "QComboBox { background:#303842; color:#FFFFFF; border:1px solid #AAB3BE; border-radius:5px; "
@@ -279,9 +532,9 @@ class MainWindow(QMainWindow):
         self.key_date_combo.setMaxVisibleItems(8)
         self.key_date_combo.view().setMaximumHeight(280)
         self.key_date_combo.currentIndexChanged.connect(self.on_key_date_view_changed)
-        self.key_date_combo.setMinimumWidth(300)
-        self.key_date_combo.setMaximumWidth(480)
-        self.key_date_combo.setMinimumContentsLength(28)
+        self.key_date_combo.setMinimumWidth(240)
+        self.key_date_combo.setMaximumWidth(400)
+        self.key_date_combo.setMinimumContentsLength(22)
         self.key_date_combo.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
         self.key_date_combo.view().setMinimumWidth(560)
         self.key_date_combo.setToolTip(
@@ -291,27 +544,25 @@ class MainWindow(QMainWindow):
         self.currency_combo.addItems(list(CURRENCIES))
         self.currency_combo.setCurrentText(self.state.active_currency)
         self.currency_combo.currentTextChanged.connect(self.on_currency_changed)
-        self.country_combo.setMinimumWidth(190)
-        self.country_combo.setMaximumWidth(280)
-        self.country_combo.setMinimumContentsLength(18)
+        self.country_combo.setMinimumWidth(160)
+        self.country_combo.setMaximumWidth(220)
+        self.country_combo.setMinimumContentsLength(15)
         self.country_combo.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
         self.country_combo.setToolTip("Choose the destination shown in the pricing curve while working in Pricing or Campaigns.")
         self.country_combo.setAccessibleName("Timeline destination")
         self.currency_combo.setFixedWidth(76)
         self.currency_combo.setToolTip("Choose the currency shown in the pricing curve and sales impact.")
         self.currency_combo.setAccessibleName("Timeline currency")
+        self.vat_rate_spin.setFixedWidth(86)
+        self.vat_override_checkbox.setText("VAT override")
+        self.vat_destination_adjustment_spin.setFixedWidth(68)
+        self.utilization_override_checkbox.setText("Util. override")
+        self.utilization_spin.setSuffix("%")
+        self.utilization_spin.setFixedWidth(66)
 
         self.date_toolbar = QToolBar("Shared pricing and campaign timeline", self)
         self.date_toolbar.setMovable(False)
         self.date_toolbar.setFloatable(False)
-        self.date_toolbar.addWidget(QLabel("Destination"))
-        self.date_toolbar.addWidget(self.country_combo)
-        self.date_toolbar.addWidget(self.currency_combo)
-        self.timeline_section_divider = QLabel("|")
-        self.timeline_section_divider.setAlignment(Qt.AlignCenter)
-        self.timeline_section_divider.setFixedWidth(26)
-        self.timeline_section_divider.setStyleSheet("color:#8A939E; font-size:24px; font-weight:600; padding:0 5px;")
-        self.date_toolbar.addWidget(self.timeline_section_divider)
         self.date_toolbar.addWidget(QLabel("Timeline"))
         self.date_toolbar.addSeparator()
         self.date_toolbar.addWidget(self.key_date_combo)
@@ -326,8 +577,8 @@ class MainWindow(QMainWindow):
         self.date_toolbar.addSeparator()
         self.add_timeline_date_btn = QToolButton()
         self.add_timeline_date_btn.setText("＋ Add dated change")
-        self.add_timeline_date_btn.setMinimumWidth(185)
-        self.add_timeline_date_btn.setMinimumHeight(34)
+        self.add_timeline_date_btn.setMinimumWidth(145)
+        self.add_timeline_date_btn.setMinimumHeight(30)
         self.add_timeline_date_btn.setPopupMode(QToolButton.InstantPopup)
         self.add_timeline_date_btn.setToolTip("Add a promotion or a price-change date to the shared timeline.")
         add_date_menu = QMenu(self.add_timeline_date_btn)
@@ -344,7 +595,7 @@ class MainWindow(QMainWindow):
         self.delete_timeline_date_btn.setEnabled(False)
         self.date_toolbar.addWidget(self.delete_timeline_date_btn)
         self.move_timeline_date_btn = QToolButton()
-        self.move_timeline_date_btn.setText("Move start date…")
+        self.move_timeline_date_btn.setText("Move date…")
         self.move_timeline_date_btn.setToolTip("Choose a planned price change or promotion and move its start using a calendar.")
         self.move_timeline_date_btn.clicked.connect(self._move_timeline_event)
         self.move_timeline_date_btn.setEnabled(False)
@@ -355,21 +606,21 @@ class MainWindow(QMainWindow):
         self.timeline_preview_btn.clicked.connect(self._preview_timeline_changes)
         self.timeline_preview_btn.setEnabled(False)
         self.date_toolbar.addWidget(self.timeline_preview_btn)
-        self.date_toolbar.addSeparator()
+        self.date_toolbar.setStyleSheet(
+            "QToolBar { spacing:3px; padding:2px; font-size:9pt; } "
+            "QToolButton { padding:2px 5px; font-size:9pt; } QLabel { font-size:9pt; }"
+        )
         self.pricing_toggle_btn = QToolButton()
         self.pricing_toggle_btn.setText("Pricing")
         self.pricing_toggle_btn.setToolTip("Show pricing controls and fold the campaign panel")
         self.pricing_toggle_btn.setCheckable(True)
         self.pricing_toggle_btn.setChecked(True)
         self.pricing_toggle_btn.clicked.connect(self.open_pricing_panel)
-        self.date_toolbar.addWidget(self.pricing_toggle_btn)
         self.campaigns_toggle_btn = QToolButton()
         self.campaigns_toggle_btn.setText("Campaigns")
         self.campaigns_toggle_btn.setToolTip("Show or fold the right campaign panel")
         self.campaigns_toggle_btn.setCheckable(True)
         self.campaigns_toggle_btn.clicked.connect(self.open_promo_planner)
-        self.date_toolbar.addWidget(self.campaigns_toggle_btn)
-        self.addToolBar(Qt.TopToolBarArea, self.date_toolbar)
         self.key_date_status = QLabel("Load current prices to browse scheduled dates.")
         self.key_date_status.setWordWrap(True)
         self.key_date_status.setStyleSheet("color:#555555; padding:3px 0;")
@@ -381,6 +632,35 @@ class MainWindow(QMainWindow):
             "QComboBox QAbstractItemView { background:#3D424A; color:#FFFFFF; "
             "selection-color:#FFFFFF; selection-background-color:#59616B; }"
         )
+
+        self.workspace_toolbar = QToolBar("Workspace", self)
+        self.workspace_toolbar.setMovable(False)
+        self.workspace_toolbar.setFloatable(False)
+        self.workspace_toolbar.addWidget(QLabel("Destination"))
+        self.workspace_toolbar.addWidget(self.country_combo)
+        self.workspace_toolbar.addSeparator()
+        self.workspace_toolbar.addWidget(QLabel("Currency"))
+        self.workspace_toolbar.addWidget(self.currency_combo)
+        self.workspace_toolbar.addWidget(self.vat_rate_spin)
+        self.workspace_toolbar.addWidget(self.vat_override_checkbox)
+        self.workspace_toolbar.addWidget(QLabel("Dest. VAT"))
+        self.workspace_toolbar.addWidget(self.vat_destination_adjustment_spin)
+        self.workspace_toolbar.addWidget(self.utilization_override_checkbox)
+        self.workspace_toolbar.addWidget(QLabel("Util."))
+        self.workspace_toolbar.addWidget(self.utilization_spin)
+        self.workspace_toolbar.addSeparator()
+        self.workspace_toolbar.addWidget(self.pricing_toggle_btn)
+        self.workspace_toolbar.addWidget(self.campaigns_toggle_btn)
+        self.workspace_toolbar.setStyleSheet(
+            "QToolBar { spacing:3px; padding:2px; font-size:9pt; } "
+            "QToolButton { padding:2px 5px; font-size:9pt; } "
+            "QCheckBox { spacing:3px; font-size:9pt; } QLabel { font-size:9pt; } "
+            "QComboBox, QDoubleSpinBox { font-size:9pt; }"
+        )
+        self.addToolBar(Qt.TopToolBarArea, self.workspace_toolbar)
+
+        self.addToolBarBreak(Qt.TopToolBarArea)
+        self.addToolBar(Qt.TopToolBarArea, self.date_toolbar)
 
         self.addToolBarBreak(Qt.TopToolBarArea)
         self.overview_toolbar = QToolBar("Key-date overview", self)
@@ -415,6 +695,34 @@ class MainWindow(QMainWindow):
         currency_grid.addWidget(self.official_cost_rate_label, 1, 1)
         currency_grid.addWidget(self.dual_currency_check, 2, 0, 1, 2)
 
+        self.currency_tabs = QTabWidget()
+        editor_currency_page = QWidget()
+        editor_currency_layout = QVBoxLayout(editor_currency_page)
+        editor_currency_layout.setContentsMargins(4, 4, 4, 4)
+        editor_currency_layout.addLayout(currency_grid)
+        partner_currency_page = QWidget()
+        partner_currency_layout = QVBoxLayout(partner_currency_page)
+        partner_currency_layout.setContentsMargins(4, 4, 4, 4)
+        self.partner_currency_table = QTableWidget(0, 5)
+        self.partner_currency_table.setHorizontalHeaderLabels(["Currency", "ECB GBP per USD", "ECB date", "+5% buffer", "Use"])
+        self.partner_currency_table.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
+        partner_currency_layout.addWidget(self.partner_currency_table)
+        self.add_partner_currency_btn = QPushButton("Add currency…")
+        self.add_partner_currency_btn.clicked.connect(self._add_partner_currency)
+        partner_currency_layout.addWidget(self.add_partner_currency_btn)
+        self.remove_partner_currency_btn = QPushButton("Remove selected currency")
+        self.remove_partner_currency_btn.clicked.connect(self._remove_partner_currency)
+        partner_currency_layout.addWidget(self.remove_partner_currency_btn)
+        self.refresh_partner_currency_btn = QPushButton("Refresh Fed H.10 rates")
+        self.refresh_partner_currency_btn.clicked.connect(self._refresh_partner_currency_rates)
+        partner_currency_layout.addWidget(self.refresh_partner_currency_btn)
+        self.currency_tabs.addTab(editor_currency_page, "Pricing")
+        self.currency_tabs.addTab(partner_currency_page, "Partner currencies")
+        self.partner_currency_table.itemChanged.connect(self._persist_partner_currency_table)
+        self._refresh_partner_currency_table()
+        if any(float(values.get("ecb_rate", 0)) <= 0 for values in self.partner_currency_rates.values()):
+            QTimer.singleShot(500, self._refresh_partner_currency_rates)
+
         self.currency_mode_banner = QLabel("")
         self.currency_mode_banner.setAlignment(Qt.AlignCenter)
         self.currency_mode_banner.setStyleSheet(
@@ -425,12 +733,13 @@ class MainWindow(QMainWindow):
         self.currency_mode_banner.setVisible(False)
 
         # Drag tools
-        mode_row_1 = QHBoxLayout()
-        mode_row_2 = QHBoxLayout()
-        mode_row_3 = QHBoxLayout()
+        mode_grid = QGridLayout()
+        mode_grid.setHorizontalSpacing(3)
+        mode_grid.setVerticalSpacing(3)
 
         mode_specs = [
             ("inflate", "Inflate"),
+            ("line", "Line"),
             ("shift_abs_up", "+Abs"),
             ("shift_pct_up", "+%"),
             ("rotate_left", "Rotate L"),
@@ -443,6 +752,7 @@ class MainWindow(QMainWindow):
 
         tooltips = {
                 "inflate": "Drag one point to bulge the whole curve.",
+                "line": "Drag a point to align existing durations to the line between day 1 and day 30 prices.",
                 "shift_abs_up": "Drag to shift the selected plan by an absolute amount.",
                 "shift_pct_up": "Drag to shift the selected plan by a percentage.",
                 "rotate_left": "Select pivot point, then drag to rotate the left side.",
@@ -457,7 +767,7 @@ class MainWindow(QMainWindow):
             btn = QToolButton()
             btn.setText(label)
             btn.setCheckable(True)
-            btn.setFixedSize(76, 34)
+            btn.setFixedSize(68, 32)
             btn.clicked.connect(lambda checked, k=key: self.set_drag_mode(k))
             self.mode_buttons[key] = btn
 
@@ -466,12 +776,7 @@ class MainWindow(QMainWindow):
             # btn.setToolTipDuration(8000)
             # btn.setMouseTracking(True)
 
-            if i < 3:
-                mode_row_1.addWidget(btn)
-            elif i < 6:
-                mode_row_2.addWidget(btn)
-            else:
-                mode_row_3.addWidget(btn)
+            mode_grid.addWidget(btn, i // 4, i % 4)
 
         self.mode_buttons["inflate"].setChecked(True)
 
@@ -511,6 +816,12 @@ class MainWindow(QMainWindow):
         self.partner_pack_btn = QPushButton("Create partner pack…")
         self.partner_pack_btn.setToolTip("Create an official partner pack for the selected Timeline date.")
         self.partner_pack_btn.clicked.connect(self._create_timeline_partner_pack)
+        self.test_partner_pack_btn = QPushButton("Create test partner pack…")
+        self.test_partner_pack_btn.setToolTip("Export a test partner pack from the selected prices without publishing or locking the date.")
+        self.test_partner_pack_btn.clicked.connect(self._create_test_partner_pack)
+        self.currency_refresh_pack_btn = QPushButton("Refresh partner currencies…")
+        self.currency_refresh_pack_btn.setToolTip("Rebuild managed currency prices from the latest official pack without changing USD/EUR prices or eligibility.")
+        self.currency_refresh_pack_btn.clicked.connect(self._create_currency_refresh_pack)
         self.import_excel_btn = QPushButton("Import Excel…")
         self.import_excel_btn.setToolTip("Import edited list prices into the selected Timeline date; confirmation shows the target date.")
         self.import_excel_btn.clicked.connect(self.load_pricebook)
@@ -604,9 +915,7 @@ class MainWindow(QMainWindow):
         controls_layout.addWidget(self.country_info_label)
         controls_layout.addWidget(QLabel("Curve tools"))
         controls_layout.addWidget(self.drag_safety_label)
-        controls_layout.addLayout(mode_row_1)
-        controls_layout.addLayout(mode_row_2)
-        controls_layout.addLayout(mode_row_3)
+        controls_layout.addLayout(mode_grid)
         controls_layout.addWidget(self.open_market_insights_btn)
         controls_layout.addWidget(self.selection_label)
         controls_layout.addWidget(self.remove_promo_btn)
@@ -702,15 +1011,30 @@ class MainWindow(QMainWindow):
         global_actions.setSpacing(6)
         global_actions.addWidget(self.import_excel_btn, 0, 0)
         global_actions.addWidget(self.export_btn, 0, 1)
-        global_actions.addWidget(self.partner_pack_btn, 1, 0, 1, 2)
+        global_actions.addWidget(self.partner_pack_btn, 1, 0)
+        global_actions.addWidget(self.test_partner_pack_btn, 1, 1)
+        global_actions.addWidget(self.currency_refresh_pack_btn, 2, 0, 1, 2)
 
         side_layout.addWidget(impact_box)
-        side_layout.addWidget(QLabel("Currency & data"))
-        side_layout.addLayout(currency_grid)
-        side_layout.addWidget(self.currency_mode_banner)
+        side_layout.addWidget(pricing_controls, 1)
         side_layout.addWidget(self.key_date_status)
         side_layout.addLayout(global_actions)
-        side_layout.addWidget(pricing_controls, 1)
+        side_layout.addLayout(currency_grid)
+        side_layout.addWidget(QLabel("Currencies"))
+        side_layout.addWidget(self.currency_tabs)
+        side_layout.addWidget(self.currency_mode_banner)
+        shortcuts = QLabel(
+            "Shortcuts\n"
+            "Shift + drag · edit price\n"
+            "Ctrl+Alt + click · toggle partner publishing\n"
+            "Alt + click · approve below-floor export\n"
+            "Ctrl+S · save   Ctrl+Z · reset package\n"
+            "Ctrl+E / C · switch currency\n"
+            "Q · price/GB labels   S · competitors   H · home"
+        )
+        shortcuts.setWordWrap(True)
+        shortcuts.setStyleSheet("color:#555; font-size:11px; padding:6px; border-top:1px solid #ddd;")
+        side_layout.addWidget(shortcuts)
 
         # Canvas
         self.canvas = PriceCurveCanvas()
@@ -721,6 +1045,7 @@ class MainWindow(QMainWindow):
         self.canvas.promoSelected.connect(self.on_promo_selected_from_chart)
         self.canvas.manualPromoSelected.connect(self.on_manual_promo_selected_from_chart)
         self.canvas.belowCostApprovalRequested.connect(self.approve_point_below_cost)
+        self.canvas.partnerPublishToggleRequested.connect(self.toggle_partner_publish)
         self.canvas.statusChanged.connect(self.statusBar().showMessage)
 
         self.splitter.addWidget(self.side_panel)
@@ -728,6 +1053,7 @@ class MainWindow(QMainWindow):
         self.splitter.setStretchFactor(0, 0)
         self.splitter.setStretchFactor(1, 1)
         self.splitter.setSizes([350, 1130])
+        self.splitter.setStretchFactor(0, 1)
         self.splitter.setCollapsible(0, True)
         self.splitter.setCollapsible(1, False)
         self.refresh_campaign_panel()
@@ -818,7 +1144,7 @@ class MainWindow(QMainWindow):
             self.splitter.setSizes([left, total - left, 0])
 
     def _set_workspace_mode(self, mode: str) -> None:
-        if mode == "campaigns" and (self.autosave_dirty or getattr(self, "_save_future", None) is not None):
+        if mode == "campaigns" and self.unsaved_edits:
             if not self._confirm_price_view_switch():
                 return
         self._workspace_mode = mode if mode in {"campaigns", "canvas"} else "prices"
@@ -889,8 +1215,6 @@ class MainWindow(QMainWindow):
         planner.tabs.setCurrentWidget(planner.create_tab)
 
     def _move_timeline_event(self) -> None:
-        if getattr(self, "_save_future", None) is not None:
-            self._finish_background_save(wait=True)
         options = []
         today = date.today()
         for marker in self.timeline.event_markers():
@@ -1024,8 +1348,6 @@ class MainWindow(QMainWindow):
             temporary.replace(path)
 
     def _delete_timeline_event(self) -> None:
-        if getattr(self, "_save_future", None) is not None:
-            self._finish_background_save(wait=True)
         key_date = self._active_key_date
         if not key_date:
             return
@@ -1053,9 +1375,9 @@ class MainWindow(QMainWindow):
             return
         kind, campaign_id = options[label]
         # Discard pending edits belonging to the cancelled event, so switching
-        # dates cannot autosave and accidentally recreate it.
+        # dates cannot be edited and accidentally recreate it.
         if kind == "price":
-            self.autosave_dirty = False
+            self.unsaved_edits = False
         elif not self._confirm_price_view_switch():
             return
         try:
@@ -1124,10 +1446,9 @@ class MainWindow(QMainWindow):
             self._reload_editor_from_shared_timeline(self._active_key_date)
 
     def _reload_editor_from_shared_timeline(self, selected_date: str | None = None) -> None:
-        if getattr(self, "_save_future", None) is not None:
-            self._finish_background_save(wait=True)
-        if getattr(self, "autosave_dirty", False) and self._dated_edit_allowed():
-            self._save_key_date_prices(silent=True)
+        if getattr(self, "unsaved_edits", False) and self._dated_edit_allowed():
+            if not self._confirm_price_view_switch():
+                return
         self._price_view_cache.clear()
         current = self.timeline.project()
         if current.empty:
@@ -1147,7 +1468,7 @@ class MainWindow(QMainWindow):
         else:
             self._refresh_key_date_views()
             self._load_price_view_data(None)
-        self.autosave_dirty = False
+        self.unsaved_edits = False
         self.refresh_campaign_panel()
 
     def _sync_planner_date_from_editor(self, _index: int = -1) -> None:
@@ -1394,8 +1715,6 @@ class MainWindow(QMainWindow):
         self.refresh_canvas()
 
     def open_promo_planner(self) -> None:
-        if getattr(self, "_save_future", None) is not None:
-            self._finish_background_save(wait=True)
         if self.planner_workspace is None:
             self._retry_planner_workspace()
         if self.campaign_dock is not None:
@@ -1497,8 +1816,6 @@ class MainWindow(QMainWindow):
         if not self._confirm_price_view_switch():
             event.ignore()
             return
-        if hasattr(self, "_save_executor"):
-            self._save_executor.shutdown(wait=True)
         super().closeEvent(event)
     
     def set_drag_mode(self, mode_key: str):
@@ -1726,7 +2043,7 @@ class MainWindow(QMainWindow):
         if self._active_key_date:
             effective = date.fromisoformat(self._active_key_date) + timedelta(days=1)
             self.key_date_status.setText(
-                f"Editing prices effective {effective:%d %b %Y}. Changes are saved for this date."
+                f"Editing prices effective {effective:%d %b %Y}. Press Ctrl+S to save."
                 if editable else f"{effective:%d %b %Y} · Read only. Add a new dated change to revise prices."
             )
             self.key_date_status.setStyleSheet("color:#8a4b08; font-weight:600; padding:3px 0;")
@@ -1750,39 +2067,36 @@ class MainWindow(QMainWindow):
             self._manual_pricebook_path = FILES.editor_exports_dir / "manual_prices_current.xlsx"
 
     def _confirm_price_view_switch(self) -> bool:
-        if getattr(self, "_save_future", None) is not None:
-            try:
-                self._finish_background_save(wait=True)
-            except Exception as exc:
-                QMessageBox.warning(self, "Save pending prices", str(exc))
-                return False
-        if not self.autosave_dirty:
+        if not self.unsaved_edits:
             return True
-        if self._active_key_date:
-            try:
-                self._save_key_date_prices(silent=True)
-                return True
-            except Exception as exc:
-                QMessageBox.warning(self, "Save pending prices", str(exc))
-                return False
         box = QMessageBox(self)
-        box.setWindowTitle("Unsaved current prices")
-        box.setText("Save your current-price edits before switching to a scheduled date?")
-        save = box.addButton("Save current prices", QMessageBox.AcceptRole)
+        box.setWindowTitle("Unsaved price edits")
+        box.setText("Save these price edits before continuing?")
+        save = box.addButton("Save edits", QMessageBox.AcceptRole)
         discard = box.addButton("Discard edits", QMessageBox.DestructiveRole)
         box.addButton("Cancel", QMessageBox.RejectRole)
         box.exec()
         clicked = box.clickedButton()
         if clicked is save:
-            self.quick_save()
-            return not self.autosave_dirty
+            try:
+                if self._active_key_date:
+                    self._save_key_date_prices(silent=True)
+                else:
+                    self.quick_save()
+            except Exception as exc:
+                QMessageBox.warning(self, "Save pending prices", str(exc))
+            return not self.unsaved_edits
         if clicked is discard:
-            if not self._manual_pricebook_df.empty:
+            if self._active_key_date and not self._date_view_loaded_df.empty:
+                self.state.load_timeline_view(self._date_view_loaded_df)
+                self.populate_combos()
+                self.refresh_canvas()
+            elif not self._manual_pricebook_df.empty:
                 self.state.preload_pricebook(self._manual_pricebook_df)
                 self.state.preload_last_export(self._manual_pricebook_df)
                 self.populate_combos()
                 self.refresh_canvas()
-            self.autosave_dirty = False
+            self.unsaved_edits = False
             return True
         return False
 
@@ -1857,7 +2171,7 @@ class MainWindow(QMainWindow):
         self.state.load_timeline_view(view)
         self._date_view_loaded_df = view.copy()
         self.populate_combos()
-        self.autosave_dirty = False
+        self.unsaved_edits = False
         self._update_price_view_controls()
         self.refresh_canvas()
         self.statusBar().showMessage(warning_text, 12000)
@@ -1903,10 +2217,6 @@ class MainWindow(QMainWindow):
     def _save_key_date_prices(self, *, silent: bool = False) -> int:
         if not self._active_key_date:
             return 0
-        if getattr(self, "_save_future", None) is not None:
-            completed = self._finish_background_save(wait=True)
-            if not self.autosave_dirty:
-                return completed
         self._ensure_price_event()
         edited = self.state.export_prices_dataframe(refresh=False)
         campaigns = self._promo_store().list_campaigns()
@@ -1921,7 +2231,7 @@ class MainWindow(QMainWindow):
             normalize_price=self.state.round_regular_price,
         )
         self._date_view_loaded_df = edited.copy()
-        self.autosave_dirty = False
+        self.unsaved_edits = False
         effective = (date.fromisoformat(self._active_key_date) + timedelta(days=1)).isoformat()
         if any(c.monotonic_destinations and (not c.start_date or c.start_date <= effective) and effective <= c.end_date for c in campaigns):
             # Editing an anchor changes dependent PA nets. Refresh them before
@@ -2086,64 +2396,6 @@ class MainWindow(QMainWindow):
         except Exception as exc:
             self.statusBar().showMessage(f"Could not save dated prices: {exc}", 12000)
 
-    def _finish_background_save(self, *, wait=False):
-        future = getattr(self, "_save_future", None)
-        if future is None or (not wait and not future.done()):
-            return 0
-        self._save_future = None
-        self.autosave_in_progress = False
-        result = future.result()  # Propagate errors; dirty edits remain pending.
-        self._price_view_cache.clear()
-        if self._active_key_date == self._save_key:
-            self._date_view_loaded_df = result["edited"].copy()
-            self._date_view_baseline_df = result["baseline"]
-            if self._edit_revision == self._save_revision:
-                self.autosave_dirty = False
-                self._promotion_review_key = self._active_key_date
-                self._promotion_review_summary = result.get("promotion_review")
-                if hasattr(self, "campaign_preview_btn"):
-                    self._refresh_campaign_review_status()
-                if result.get("model_changed", True):
-                    self.state.load_timeline_view(result["view"])
-                    self.refresh_canvas()
-        self.statusBar().showMessage("Dated prices saved." + (" Newer edits are still pending." if self.autosave_dirty else ""), 5000)
-        return result["count"]
-
-    def _start_background_save(self):
-        if self._save_future is not None or not self.autosave_dirty or not self._dated_edit_allowed() or self.canvas.is_dragging:
-            return
-        try:
-            try:
-                from automation.pricing_editor.background_save import save_editor_snapshot
-            except ImportError:
-                from pricing_editor.background_save import save_editor_snapshot
-            # Freeze mutable model state before handing it to the worker. It never touches live Qt/state objects.
-            snapshot = copy.deepcopy(self.state)
-            self._save_key = self._active_key_date
-            self._save_revision = self._edit_revision
-            label = self._price_date_event_name(self._active_key_date)
-            self._save_future = self._save_executor.submit(save_editor_snapshot, snapshot, FILES.base_dir,
-                self._save_key, self._date_view_baseline_df.copy(), self._date_view_loaded_df.copy(), label)
-            self.autosave_in_progress = True
-            self.statusBar().showMessage("Saving dated prices in the background…", 3000)
-        except Exception as exc:
-            self.autosave_in_progress = False
-            self.statusBar().showMessage(f"Could not start saving: {exc}", 12000)
-
-    def autosave(self):
-        try:
-            if getattr(self, "_save_future", None) is not None:
-                self._finish_background_save()
-            if not self._dated_edit_allowed() or not self.autosave_dirty or self.autosave_in_progress or self.canvas.is_dragging:
-                return
-            now = time.monotonic()
-            if now - self._last_edit_at >= 15 or now - self._dirty_since >= 90:
-                self._start_background_save()
-        except Exception as exc:
-            self._last_edit_at = time.monotonic()  # Retry after a pause, not every timer tick.
-            self._dirty_since = self._last_edit_at
-            self.statusBar().showMessage(f"Could not autosave; edits remain pending: {exc}", 12000)
-
     def export_prices(self):
         """Create a pack for the displayed date, publishing only editable dates."""
         self._create_timeline_partner_pack()
@@ -2168,19 +2420,78 @@ class MainWindow(QMainWindow):
         self._export_key_date_prices(official=False)
 
     def _create_timeline_partner_pack(self) -> None:
-        self._export_key_date_prices(official=True)
+        self._export_key_date_prices(official=True, test_pack=False)
 
-    def _export_key_date_prices(self, *, official: bool = True) -> None:
+    def _create_test_partner_pack(self) -> None:
+        self._export_key_date_prices(official=True, test_pack=True)
+
+    def _create_currency_refresh_pack(self) -> None:
+        official_packs = []
+        for timestamp in self.saved_state_timestamps(official_only=True):
+            metadata = self.read_export_metadata(timestamp)
+            pack_path = Path(str(metadata.get("partner_zip_path", "")))
+            if pack_path.is_file():
+                official_packs.append((timestamp, pack_path))
+        if not official_packs:
+            return QMessageBox.warning(
+                self, "Refresh partner currencies",
+                "No previous official partner pack was found. Create an official pack first.",
+            )
+        pack_labels = []
+        label_to_pack = {}
+        for timestamp, pack_path in official_packs:
+            metadata = self.read_export_metadata(timestamp)
+            pack_name = str(metadata.get("name", "")).strip()
+            label = f"{timestamp} — {pack_path.name}" + (f" ({pack_name})" if pack_name else "")
+            pack_labels.append(label)
+            label_to_pack[label] = (timestamp, pack_path)
+        selected, accepted = QInputDialog.getItem(
+            self, "Choose source partner pack", "Use published pack as the price baseline:",
+            pack_labels, 0, False,
+        )
+        if not accepted or not selected:
+            return
+        timestamp, source_zip = label_to_pack[selected]
+        rates = {
+            code: float(values.get("use_rate", 0))
+            for code, values in self.partner_currency_rates.items()
+            if float(values.get("use_rate", 0)) > 0
+        }
+        if not rates:
+            return QMessageBox.warning(
+                self, "Refresh partner currencies",
+                "No managed currency has a valid Use rate. Set a rate in Partner currencies first.",
+            )
+        target_dir = FILES.partner_packs_dir / "currency_updates"
+        target_dir.mkdir(parents=True, exist_ok=True)
+        update_date = date.today().isoformat()
+        target = target_dir / f"TT_prices_from_{timestamp}_currency_update_{update_date}.zip"
+        version = 2
+        while target.exists():
+            target = target_dir / f"TT_prices_from_{timestamp}_currency_update_{update_date}_{version}.zip"
+            version += 1
+        try:
+            result = build_currency_refresh_pack(source_zip, target, rates)
+        except Exception as exc:
+            return QMessageBox.critical(self, "Currency refresh pack failed", str(exc))
+        QMessageBox.information(
+            self, "Currency refresh pack complete",
+            "Managed currency prices were refreshed from the latest official pack. "
+            "USD/EUR prices, destination/region data, and eligibility were copied unchanged. "
+            f"\n\nSource pack: {source_zip}\nNew pack: {result}",
+        )
+
+    def _export_key_date_prices(self, *, official: bool = True, test_pack: bool = False) -> None:
         """Download displayed prices; only editable dated packs publish changes."""
         key_date = self._active_key_date
         create_pack = official  # Retain compatibility with the two button callbacks.
-        publish = create_pack and self._dated_edit_allowed()
+        publish = create_pack and not test_pack and self._dated_edit_allowed()
         if key_date is None:
             # Reload today's official projection so a long-running app or a
             # date rollover cannot export stale current prices.
             self._price_view_cache.clear()
             self._load_price_view_data(None)
-        if self.autosave_dirty:
+        if self.unsaved_edits:
             try:
                 self._save_key_date_prices(silent=True)
             except Exception as exc:
@@ -2189,7 +2500,8 @@ class MainWindow(QMainWindow):
         timestamp = effective_date.strftime("%Y%m%d")
         pack_name = ""
         if create_pack:
-            prompt = ("Pack name (publishes the included dated price changes):" if publish else
+            prompt = ("Test pack name (nothing will be published or locked):" if test_pack else
+                      "Pack name (publishes the included dated price changes):" if publish else
                       "Reference pack name (exports displayed prices; nothing is published):")
             pack_name, accepted = QInputDialog.getText(self, "Create partner pack", prompt)
             pack_name = pack_name.strip()
@@ -2199,6 +2511,7 @@ class MainWindow(QMainWindow):
                     if create_pack else FILES.work_dir / "promo_planner" / "key_date_exports" / timestamp)
         date_dir.mkdir(parents=True, exist_ok=True)
         stage_book = date_dir / "manual_prices_current.xlsx"
+        stage_csv = date_dir / "manual_prices_current.csv"
         export_path = stage_book
         if not create_pack:
             suggested = FILES.editor_exports_dir / f"manual_prices_{effective_date.isoformat()}.xlsx"
@@ -2214,9 +2527,15 @@ class MainWindow(QMainWindow):
             pending_pa = prices.get("_PromoPlannerPAUnresolved", pd.Series(False, index=prices.index))
             if publish and pending_pa.astype(str).str.lower().isin({"true", "1", "1.0"}).any():
                 raise ValueError("PA adjustments below cost need approval in Preview & resolve, or removal before publication.")
-            write_pricing_workbook(prices, stage_book, promo_catalog=self.state.promo_catalog)
-            if export_path.resolve() != stage_book.resolve():
-                write_pricing_workbook(prices, export_path, promo_catalog=self.state.promo_catalog)
+            if create_pack:
+                # Partner packs consume the computed snapshot directly. Avoid
+                # generating an Excel workbook unless the user explicitly
+                # requested an editable Excel export.
+                prices.to_csv(stage_csv, index=False)
+            else:
+                write_pricing_workbook(prices, stage_book, promo_catalog=self.state.promo_catalog)
+                if export_path.resolve() != stage_book.resolve():
+                    write_pricing_workbook(prices, export_path, promo_catalog=self.state.promo_catalog)
         except Exception as exc:
             return QMessageBox.critical(self, "Export failed", str(exc))
         if not create_pack:
@@ -2224,21 +2543,27 @@ class MainWindow(QMainWindow):
             return
         compare_timestamp = self.select_partner_compare_timestamp(timestamp)
         default_zip = self.official_partner_pack_filename(timestamp, pack_name)
-        if not publish:
+        if test_pack:
+            default_zip = Path(default_zip).stem + "_TEST.zip"
+        elif not publish:
             default_zip = Path(default_zip).stem + "_REFERENCE.zip"
-        default_dir = self.partner_pack_dir_for_status(True) if publish else FILES.partner_packs_dir / "reference"
+        default_dir = self.partner_pack_dir_for_status(True) if publish else FILES.partner_packs_dir / ("test" if test_pack else "reference")
         path, _ = QFileDialog.getSaveFileName(self, "Save partner pack ZIP", str(default_dir / default_zip), "Zip files (*.zip)")
         if not path:
             return
         try:
             zip_path = (self.partner_zip_path_in_status_folder(Path(path), True) if publish
                         else Path(path).with_suffix(".zip"))
-            if not publish and not zip_path.stem.upper().endswith("_REFERENCE"):
-                zip_path = zip_path.with_name(zip_path.stem + "_REFERENCE.zip")
+            required_suffix = "_TEST" if test_pack else "_REFERENCE"
+            if not publish and not zip_path.stem.upper().endswith(required_suffix):
+                zip_path = zip_path.with_name(zip_path.stem + f"{required_suffix}.zip")
             zip_path.parent.mkdir(parents=True, exist_ok=True)
             result = build_partner_price_pack(date_dir, zip_path, compare_timestamp=compare_timestamp,
                 current_timestamp=timestamp, destination_table_json=FILES.destination_table_json,
-                regions_yaml=FILES.regions_yaml, ppg_csv=FILES.ppg_csv)
+                regions_yaml=FILES.regions_yaml, ppg_csv=FILES.ppg_csv,
+                partner_exchange_rates={code: float(values.get("use_rate", 0))
+                                        for code, values in self.partner_currency_rates.items()
+                                        if float(values.get("use_rate", 0)) > 0})
             history_path = self._record_partner_pack_history(prices, timestamp, result, pack_name,
                                                             compare_timestamp, official=publish)
         except Exception as exc:
@@ -2255,7 +2580,8 @@ class MainWindow(QMainWindow):
             except Exception as exc:
                 return QMessageBox.critical(self, "Official price update", f"The pack and history were created, but publishing failed:\n{exc}")
         message = ("Official pack created. Dated price changes are published; promotions keep their scheduled dates."
-                   if publish else "Reference pack created. No prices or campaigns were published or changed.")
+                   if publish else "Test pack created. No prices or campaigns were published, locked, or changed."
+                   if test_pack else "Reference pack created. No prices or campaigns were published or changed.")
         QMessageBox.information(self, "Partner pack complete", f"{message}\n\nPartner pack: {result.zip_path}\nHistory CSV: {history_path}")
 
     def populate_combos(self):
@@ -2411,6 +2737,25 @@ class MainWindow(QMainWindow):
 
     def on_country_changed(self, country: str):
         self.state.selected_country = country
+        destination = str(country).strip().upper()
+        has_override = destination in self.state.vat_adjustment_overrides
+        self.vat_override_checkbox.blockSignals(True)
+        self.vat_override_checkbox.setChecked(has_override)
+        self.vat_override_checkbox.blockSignals(False)
+        self.vat_destination_adjustment_spin.blockSignals(True)
+        self.vat_destination_adjustment_spin.setValue(
+            self.state.vat_adjustment_overrides.get(destination, self.state.vat_adjustment_share) * 100
+        )
+        self.vat_destination_adjustment_spin.blockSignals(False)
+        has_utilization_override = destination in self.state.utilization_overrides
+        self.utilization_override_checkbox.blockSignals(True)
+        self.utilization_override_checkbox.setChecked(has_utilization_override)
+        self.utilization_override_checkbox.blockSignals(False)
+        self.utilization_spin.blockSignals(True)
+        self.utilization_spin.setValue(
+            self.state.utilization_overrides.get(destination, self.state.utilization_rate) * 100
+        )
+        self.utilization_spin.blockSignals(False)
 
         points = self.state.current_points()
 
@@ -2420,7 +2765,7 @@ class MainWindow(QMainWindow):
 
         self.refresh_canvas()
 
-    def refresh_canvas(self):
+    def refresh_canvas(self, *, preserve_scale: bool = False):
         if self.canvas.is_dragging:
             # Keep prices/floor markers live; defer global totals and unchanged UI.
             self.canvas.set_curve_points(self.state.current_points(), self.state.selected_row_id)
@@ -2435,6 +2780,7 @@ class MainWindow(QMainWindow):
             promo_markers,
             self.state.selected_row_id,
             title=f"{self.state.selected_country or ''} ({self.state.active_currency})",
+            preserve_scale=preserve_scale,
         )
 
         self.refresh_currency_visuals()
@@ -2534,7 +2880,7 @@ class MainWindow(QMainWindow):
                 from automation.pricing_editor.floor_approval import approve_below_cost_point
             except ImportError:
                 from pricing_editor.floor_approval import approve_below_cost_point
-            if self.autosave_dirty and self._active_key_date:
+            if self.unsaved_edits and self._active_key_date:
                 self._save_key_date_prices(silent=True)
                 point = self.state.selected_point_info()
                 if point is None:
@@ -2548,6 +2894,34 @@ class MainWindow(QMainWindow):
             self.statusBar().showMessage("Below-cost export approved for this product in its below-floor currencies. Green tick = approved.", 10000)
         except Exception as exc:
             QMessageBox.warning(self, "Approve below-cost export", str(exc))
+
+    def toggle_partner_publish(self, row_id: str):
+        if not self._require_dated_edit():
+            return
+        point = self.state.row_index.get(str(row_id))
+        if point is None:
+            return
+        blocked = not bool(point.get("partner_export_blocked", False))
+        plan = str(point.get("plan", "")).strip().casefold()
+        unit = str(point.get("pricing_unit_id", "")).strip().casefold()
+        try:
+            threshold = float(point.get("days"))
+        except (TypeError, ValueError):
+            threshold = float("inf")
+        for candidate in self.state.row_index.values():
+            try:
+                days = float(candidate.get("days"))
+            except (TypeError, ValueError):
+                continue
+            if (str(candidate.get("plan", "")).strip().casefold() == plan
+                    and str(candidate.get("pricing_unit_id", "")).strip().casefold() == unit
+                    and days >= threshold):
+                candidate["partner_export_blocked"] = blocked
+        self._price_view_cache.clear()
+        self.mark_dirty()
+        self.refresh_canvas()
+        status = "blocked from" if point["partner_export_blocked"] else "allowed in"
+        self.statusBar().showMessage(f"This point and matching longer durations {status} partner packs. Ctrl+Alt+click toggles this.", 6000)
 
     def on_point_selected(self, row_id: str):
         self.state.selected_row_id = str(row_id)
@@ -2612,7 +2986,7 @@ class MainWindow(QMainWindow):
             self.statusBar().showMessage(
                 ("Manual promo removed: " if promo_code == "__REMOVE_PROMO__" else "Manual promo applied: ") +
                 f"{count} price point(s) updated" +
-                ("; shorter durations aligned." if align_shorter else ".") + " Autosave pending; Ctrl+S saves now.", 8000)
+                ("; shorter durations aligned." if align_shorter else ".") + " Unsaved; Ctrl+S saves now.", 8000)
         except Exception as exc:
             self.state.load_timeline_view(before)
             self.refresh_canvas()
@@ -2620,7 +2994,8 @@ class MainWindow(QMainWindow):
 
     def on_price_drag_finished(self):
         self._drag_price_event_key = None
-        self.refresh_canvas()
+        self._drag_redraw_pending = False
+        self.refresh_canvas(preserve_scale=True)
 
     def on_point_dragged(self, row_id: str, new_price: float, point_index: int):
         if not self._require_dated_edit():
@@ -2635,6 +3010,8 @@ class MainWindow(QMainWindow):
 
         if mode == "inflate":
             self.state.inflate_curve_at_point(point_index, new_price)
+        elif mode == "line":
+            self.state.align_curve_line(point_index, new_price)
         elif mode == "concave":
             self.state.apply_concave_curve(point_index, new_price)
         elif mode == "rotate_left":
@@ -2656,7 +3033,14 @@ class MainWindow(QMainWindow):
             self.state.set_scope_price(row_id, new_price)
 
         self.mark_dirty()
-        self.refresh_canvas()
+        if not self._drag_redraw_pending:
+            self._drag_redraw_pending = True
+            QTimer.singleShot(16, self._refresh_drag_curve)
+
+    def _refresh_drag_curve(self):
+        self._drag_redraw_pending = False
+        if self.canvas.is_dragging:
+            self.refresh_canvas()
 
 
     def refresh_selection_label(self):
@@ -2837,7 +3221,7 @@ class MainWindow(QMainWindow):
             self.statusBar().showMessage(
                 "Auto-load found nothing usable. Check the current price book and market files."
             )
-        self.autosave_dirty = False
+        self.unsaved_edits = False
 
 
 def run(initial_workspace: str = "prices"):
