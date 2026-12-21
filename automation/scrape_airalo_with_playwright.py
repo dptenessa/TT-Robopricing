@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import csv
+import json
+from pathlib import Path
 import os
 import random
 import re
@@ -11,7 +13,6 @@ from datetime import date
 from typing import Optional
 from urllib.parse import urljoin
 
-import pandas as pd
 try:
     from country_identity import allowed_iso3 as ppg_allowed_iso3, resolve_country
 except ImportError:
@@ -32,7 +33,9 @@ OUTPUT_CURRENT_CSV = "scrapes/airalo_current.csv"
 OUTPUT_PREVIOUS_CSV = "scrapes/airalo_previous.csv"
 WHITELIST_XLSX = "inputs/WS_PPG.csv"
 
-TEST_MODE = False
+TEST_MODE = True  # V3 diagnostic build: do not disable until reviewed.
+DIAGNOSTIC_ISO3 = {"AFG", "ALB", "DEU", "USA", "JPN"}
+DIAGNOSTIC_DIR = Path("outputs/diagnostics/airalo_html")
 TEST_LIMIT = 5
 HEADED = False
 CURRENCY = "USD"
@@ -169,19 +172,6 @@ def write_rows_to_csv(rows: list[dict], filename: str) -> None:
         writer.writerows(rows)
 
 
-def rotate_and_write_csv(rows: list[dict], current_file: str, previous_file: str) -> None:
-    ensure_parent_dir(current_file)
-    ensure_parent_dir(previous_file)
-
-    tmp_file = current_file + ".tmp"
-    write_rows_to_csv(rows, tmp_file)
-
-    if os.path.exists(current_file):
-        os.replace(current_file, previous_file)
-
-    os.replace(tmp_file, current_file)
-
-
 def setup_page(page) -> None:
     def route_handler(route):
         if route.request.resource_type in {"image", "media", "font"}:
@@ -190,24 +180,31 @@ def setup_page(page) -> None:
             route.continue_()
 
     page.route("**/*", route_handler)
-    page.set_default_timeout(60000)
-    page.set_default_navigation_timeout(90000)
+    page.set_default_timeout(3000)
+    page.set_default_navigation_timeout(20000)
 
 
-def goto_with_retry(page, url: str, tries: int = 3) -> None:
-    last_err = None
+def goto_with_retry(page, url: str, tries: int = 1) -> None:
+    last_err: Optional[Exception] = None
+
     for attempt in range(tries):
         try:
-            response = page.goto(url, wait_until="domcontentloaded", timeout=60000)
-            if response and response.status >= 400:
-                raise RuntimeError(f"HTTP {response.status}")
-            page.locator("body").wait_for(state="visible", timeout=10000)
+            page.goto(url, wait_until="domcontentloaded", timeout=20000)
+
+            try:
+                page.locator("body").wait_for(state="visible", timeout=3000)
+            except Exception:
+                pass
+
+            human_wait(page, 300, 700)
             return
-        except Exception as exc:
-            last_err = exc
+
+        except Exception as e:
+            last_err = e
             if attempt < tries - 1:
-                time.sleep(3 * (attempt + 1))
-    raise RuntimeError(f"Failed to load {url}: {last_err}")
+                time.sleep(random.uniform(1.0, 2.0))
+
+    raise RuntimeError(f"Failed to load {url} after {tries} tries: {last_err}")
 
 
 def get_visible_tab_labels(page) -> list[str]:
@@ -217,7 +214,7 @@ def get_visible_tab_labels(page) -> list[str]:
         tabs = page.locator('button[role="tab"]')
         for i in range(tabs.count()):
             txt = clean(tabs.nth(i).inner_text(timeout=1000))
-            if txt and tabs.nth(i).is_visible():
+            if txt:
                 labels.append(txt)
     except Exception:
         pass
@@ -234,11 +231,8 @@ def click_airalo_tab_by_label(page, label: str) -> bool:
             txt = clean(tab.inner_text(timeout=1000))
 
             if txt.lower() == label.lower():
-                tab.click(timeout=10000)
-                if tab.get_attribute("aria-selected") is not None:
-                    from playwright.sync_api import expect
-                    expect(tab).to_have_attribute("aria-selected", "true", timeout=10000)
-                human_wait(page, 800, 1200)
+                tab.click(timeout=5000, force=True)
+                human_wait(page, 400, 900)
                 return True
 
     except Exception:
@@ -303,10 +297,6 @@ def get_country_links(page) -> list[dict[str, str]]:
     goto_with_retry(page, COUNTRIES_URL)
     accept_cookies(page)
 
-    try:
-        page.locator('a[href$="-esim"]').first.wait_for(state="attached", timeout=20000)
-    except Exception:
-        pass
     html = page.content()
     soup = BeautifulSoup(html, "html.parser")
 
@@ -356,12 +346,16 @@ def get_country_links(page) -> list[dict[str, str]]:
 
 
 def detect_currency_from_text(text: str) -> str:
-    upper = text.upper()
-    if "USD" in upper or "US$" in upper or "$" in text:
-        return "USD"
-    if "EUR" in upper or "€" in text:
+    # Never infer the displayed currency from the requested cookie.
+    usd = bool(re.search(r"\bUSD\b|US\$", text, re.I))
+    eur = bool(re.search(r"\bEUR\b|€", text, re.I))
+    if usd and eur:
+        return ""
+    if eur:
         return "EUR"
-    return "UNKNOWN"
+    if usd:
+        return "USD"
+    return ""  # An unqualified dollar sign is ambiguous.
 
 
 def make_row(
@@ -396,18 +390,22 @@ def make_row(
 
 
 def merge_currency_rows(usd_rows: list[dict], eur_rows: list[dict]) -> list[dict]:
+    # Both page visits can return USD; use observed currency, not visit order.
     merged = {}
     for row in usd_rows + eur_rows:
         currency = row.get("currency")
         if currency not in {"USD", "EUR"}:
             continue
         key = (row["plan"], str(row["gb"]), int(row["days"]))
-        if key not in merged:
-            merged[key] = dict(row, usd_price=None, eur_price=None)
-        target = merged[key]
-        target[currency.lower() + "_price"] = row["price"]
-        if currency == "USD":
-            target.update(price=row["price"], currency="USD")
+        target = merged.setdefault(key, dict(row, usd_price=None, eur_price=None))
+        field = "usd_price" if currency == "USD" else "eur_price"
+        if target[field] is not None and target[field] != row["price"]:
+            print(f"[price-conflict] {row['provider_country']} {key} {currency}: "
+                  f"{target[field]} vs {row['price']}; retaining first observation")
+            continue
+        target[field] = row["price"]
+        if currency == "USD" or target["usd_price"] is None:
+            target.update(price=row["price"], currency=currency, name=row["name"])
     return dedupe_rows(list(merged.values()))
 
 
@@ -451,80 +449,72 @@ def dedupe_rows(rows: list[dict]) -> list[dict]:
     return sorted(dedup.values(), key=sort_key)
 
 
-def wait_for_packages(page, provider_country, url, expected_plan=None, timeout_s=15):
-    # Require parseable cards, not merely a loaded document. Two consecutive
-    # identical readings reduce the risk of capturing a partially rendered list.
-    deadline = time.monotonic() + timeout_s
-    previous = None
-    while time.monotonic() < deadline:
-        rows = extract_data_only_rows(page, provider_country, url)
-        if expected_plan:
-            rows = [r for r in rows if r["plan"] == expected_plan]
-        signature = tuple((r["plan"], r["gb"], r["days"], r["currency"], r["price"]) for r in rows)
-        if rows and signature == previous:
-            return rows
-        previous = signature
-        page.wait_for_timeout(650)
-    return []
+CARD_SELECTORS = [
+    '[data-testid="sim-package-card"]',
+    '[data-testid*="package-card"]',
+    '[data-testid*="package_card"]',
+    '[aria-label*="Select" i]',
+]
 
 
-def scrape_country(page, url: str, provider_country: str) -> list[dict]:
+def snapshot(page, country, requested, stage):
+    # Capture only public package/tab markup, not scripts, cookies, forms,
+    # browser storage or whole-page embedded application state.
+    safe = re.sub(r"[^a-z0-9]+", "_", country.lower()).strip("_")
+    path = DIAGNOSTIC_DIR / f"{safe}_{requested}_{stage}.html"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    selector = ','.join(CARD_SELECTORS + ['[role="tab"]', '[role="tabpanel"]'])
+    fragments = page.locator(selector).evaluate_all("""els => els.slice(0,100).map(e => {
+      const clone = e.cloneNode(true);
+      clone.querySelectorAll('script,style,input,textarea,form,iframe,img,svg').forEach(n=>n.remove());
+      for(const n of [clone,...clone.querySelectorAll('*')]) {
+        for(const a of [...n.attributes]) {
+          if(!['role','aria-label','aria-selected','aria-hidden','data-testid','class','hidden'].includes(a.name)) n.removeAttribute(a.name);
+        }
+      }
+      return clone.outerHTML;
+    })""")
+    path.write_text("<!doctype html><meta charset='utf-8'>\n" + "\n<hr>\n".join(fragments), encoding="utf-8")
+    print(f"[snapshot] {path} fragments={len(fragments)}", flush=True)
+
+
+def wait_for_packages(page, country, url, expected=None, seconds=4):
+    deadline = time.monotonic() + seconds
+    best = []
+    while True:
+        rows = extract_data_only_rows(page, country, url)
+        matching = [r for r in rows if expected is None or r['plan'] == expected]
+        if len(matching) > len(best):
+            best = matching
+        if time.monotonic() >= deadline:
+            return best
+        page.wait_for_timeout(500)
+
+
+def scrape_country(page, url: str, provider_country: str, requested: str) -> list[dict]:
     goto_with_retry(page, url)
     accept_cookies(page)
-    # Wait for the data tabs to hydrate before interpreting the default panel.
-    try:
-        page.get_by_role("tab", name=re.compile(r"^(Data|Fixed data|Standard|Unlimited)$", re.I)).first.wait_for(state="visible", timeout=12000)
-    except Exception:
-        pass
-    labels = get_visible_tab_labels(page)
-    if any(label.lower() == "data" for label in labels):
-        if not click_airalo_tab_by_label(page, "Data"):
-            return []
-    # Nested plan tabs may appear after selecting Data.
-    page.wait_for_timeout(1000)
-    labels = get_visible_tab_labels(page)
-    print(f"[tabs] {provider_country}: {labels}")
     rows = []
-    fixed = next((x for x in labels if x.lower() in {"fixed data", "standard"}), None)
-    unlimited = next((x for x in labels if x.lower() == "unlimited"), None)
-    if fixed or unlimited:
-        for label, plan in ((fixed, "Standard"), (unlimited, "Unlimited")):
-            if label is None:
-                continue
-            if not click_airalo_tab_by_label(page, label):
-                raise RuntimeError(f"Could not select {label}")
-            extracted = wait_for_packages(page, provider_country, url, plan)
-            if not extracted:
-                raise RuntimeError(f"No parseable {label} packages")
-            rows.extend(extracted)
-    else:
-        rows = wait_for_packages(page, provider_country, url)
-    print(f"[extract] {provider_country}: rows={len(rows)}")
-    return dedupe_rows(rows)
-
-
-def scrape_currency(context, page, url, provider_country, currency, tries=2):
-    for attempt in range(1, tries + 1):
-        try:
-            set_currency_cookie(context, currency)
-            rows = scrape_country(page, url, provider_country)
-            matching = [r for r in rows if r["currency"] == currency]
-            if matching and len(matching) == len(rows):
-                return matching
-            print(f"[retry] {provider_country} {currency}: {len(matching)}/{len(rows)} matching currency rows")
-        except Exception as exc:
-            print(f"[retry] {provider_country} {currency}: {type(exc).__name__}: {exc}")
-        slug = re.sub(r"[^a-z0-9]+", "_", provider_country.lower()).strip("_")
-        debug_file = f"outputs/diagnostics/airalo_html/{slug}_{currency}_{attempt}.html"
-        try:
-            ensure_parent_dir(debug_file)
-            with open(debug_file, "w", encoding="utf-8") as f:
-                f.write(page.content())
-        except Exception as exc:
-            print(f"[debug] could not save HTML: {exc}")
-        if attempt < tries:
-            time.sleep(3)
-    return []
+    labels = get_visible_tab_labels(page)
+    print(f"[tabs] {provider_country} {requested}: {labels}", flush=True)
+    if "Data" in labels:
+        click_airalo_tab_by_label(page, "Data")
+    rows.extend(wait_for_packages(page, provider_country, url, seconds=3))
+    snapshot(page, provider_country, requested, "default")
+    labels = get_visible_tab_labels(page)
+    for label, plan in [("Fixed data", "Standard"), ("Standard", "Standard"), ("Unlimited", "Unlimited")]:
+        if label not in labels:
+            continue
+        if click_airalo_tab_by_label(page, label):
+            found = wait_for_packages(page, provider_country, url, expected=plan)
+            rows.extend(found)
+            print(f"[tab-result] {provider_country} {requested} {label}: {len(found)}", flush=True)
+        else:
+            print(f"[tab-failed] {provider_country} {requested} {label}", flush=True)
+        snapshot(page, provider_country, requested, label.lower().replace(' ', '_'))
+    rows = dedupe_rows(rows)
+    print(f"[extract] {provider_country} requested={requested} USD={sum(r['currency']=='USD' for r in rows)} EUR={sum(r['currency']=='EUR' for r in rows)}", flush=True)
+    return rows
 
 
 def extract_single_package_from_text(
@@ -599,55 +589,25 @@ def extract_data_only_rows(page, provider_country: str, url: str) -> list[dict]:
     Avoid broad parent containers because they mix prices/days/GB from multiple cards.
     """
 
-    card_selectors = [
-        '[data-testid="sim-package-card"]',
-        '[data-testid*="package-card"]',
-        '[data-testid*="package_card"]',
-        'button[aria-label*="Select" i]',
-    ]
-
-    all_rows: list[dict] = []
-
-    for sel in card_selectors:
-        try:
-            loc = page.locator(sel)
-            count = min(loc.count(), 40)
-
-            if count == 0:
+    # Read all candidate labels in one browser call. Prioritize individual
+    # Select controls; use card labels/text as a fallback, not broad parents.
+    candidates = page.locator(','.join(CARD_SELECTORS)).evaluate_all("""els => els.slice(0,150).filter(e=>{
+      const r=e.getBoundingClientRect(); const s=getComputedStyle(e);
+      return r.width>0 && r.height>0 && s.visibility!=='hidden' && !e.closest('[aria-hidden="true"],[hidden]');
+    }).map(e=>({label:e.getAttribute('aria-label')||'',text:e.innerText||'',
+                 select:/select/i.test(e.getAttribute('aria-label')||'')}))""")
+    all_rows = []
+    for item in sorted(candidates, key=lambda x: not x['select']):
+        for raw in [clean(item['label']), clean(item['text'])]:
+            if not raw or re.search(r"\b(calls?|minutes?|sms|texts?)\b", raw, flags=re.I):
                 continue
-
-            for i in range(count):
-                item = loc.nth(i)
-
-                try:
-                    if not item.is_visible():
-                        continue
-
-                    raw = clean(item.get_attribute("aria-label") or "")
-
-                    if not raw or not re.search(r"(?:USD|EUR|US\$|\$|€)\s*\d", raw, re.I):
-                        raw = clean(item.inner_text(timeout=1000))
-
-                    if not raw:
-                        continue
-
-                    if re.search(r"\b(calls?|minutes?|sms|texts?)\b", raw, flags=re.I):
-                        continue
-
-                    row = extract_single_package_from_text(raw, provider_country, url)
-
-                    if row:
-                        all_rows.append(row)
-
-                except Exception:
-                    continue
-
-            if all_rows:
+            # Avoid parsing containers combining several package prices.
+            if len(re.findall(r"(?:US\$|\$|€)\s*\d", raw)) > 1:
+                continue
+            row = extract_single_package_from_text(raw, provider_country, url)
+            if row:
+                all_rows.append(row)
                 break
-
-        except Exception:
-            continue
-
     return dedupe_rows(all_rows)
 
 
@@ -659,210 +619,64 @@ def variant_id_from_fields(plan: str, gb: str, days: int | str) -> str:
 
 
 def main() -> None:
+    # This is deliberately a diagnostic-only release. Do not write to the
+    # production current/previous files or let the orchestrator combine stale data.
+    if not TEST_MODE:
+        raise SystemExit("V3 is diagnostic-only; production mode requires review.")
     allowed_iso3 = load_allowed_iso3(WHITELIST_XLSX)
-    print(f"Loaded {len(allowed_iso3)} allowed ISO3 codes from {WHITELIST_XLSX}")
-
-    all_current_rows: list[dict] = []
-    allowed_country_count = 0
-    skipped_not_whitelisted = 0
-    skipped_no_iso = 0
-    failed_countries = 0
-
+    DIAGNOSTIC_DIR.mkdir(parents=True, exist_ok=True)
+    run_dir = DIAGNOSTIC_DIR.parent
+    records = []
+    summary = []
     with sync_playwright() as p:
-        browser = p.chromium.launch(
-            headless=not HEADED,
-            args=["--no-proxy-server"],
-        )
-
-        context = browser.new_context(
-            viewport={"width": 1440, "height": 1400},
-            ignore_https_errors=True,
-            user_agent=(
-                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-                "AppleWebKit/537.36 (KHTML, like Gecko) "
-                "Chrome/124.0.0.0 Safari/537.36"
-            ),
-            locale="en-US",
-        )
-
-        set_currency_cookie(context, "USD")
-
-        page = context.new_page()
-        setup_page(page)
-
-        countries = get_country_links(page)
-        countries = sorted(countries, key=lambda x: x["provider_country"].lower())
-
-        filtered_countries = []
-        skipped_no_iso = 0
-        skipped_not_whitelisted = 0
-
-        for country_info in countries:
-            slug = country_info["slug"]
-            provider_country = country_info["provider_country"]
-
-            if slug in REGIONAL_SLUGS:
+        browser = p.chromium.launch(headless=not HEADED)
+        # Separate contexts avoid carrying site state from USD into EUR.
+        contexts = {c: browser.new_context(viewport={"width":1440,"height":1400}, locale="en-US") for c in ("USD", "EUR")}
+        pages = {c: ctx.new_page() for c,ctx in contexts.items()}
+        for c,page in pages.items():
+            setup_page(page)
+            set_currency_cookie(contexts[c], c)
+        countries = get_country_links(pages["USD"])
+        chosen = {}
+        for info in countries:
+            identity = resolve_country(info["provider_country"], WHITELIST_XLSX)
+            if identity and identity["iso3"] in DIAGNOSTIC_ISO3 and identity["iso3"] in allowed_iso3:
+                chosen.setdefault(identity["iso3"], dict(info, **identity))
+        for iso3 in sorted(DIAGNOSTIC_ISO3):
+            if iso3 not in chosen:
+                summary.append({"iso3":iso3,"status":"not_discovered_or_not_allowed"})
                 continue
-
-            iso2 = country_name_to_iso2(provider_country)
-            iso3 = iso2_to_iso3(iso2)
-
-            if not iso3:
-                skipped_no_iso += 1
-                print(f"Skipping {slug} ({provider_country}) - could not map country to ISO3")
-                continue
-
-            if iso3 not in allowed_iso3:
-                skipped_not_whitelisted += 1
-                continue
-
-            country_info["iso2"] = iso2
-            country_info["iso3"] = iso3
-            country_info["country_name"] = iso2_to_country_name(iso2)
-
-            filtered_countries.append(country_info)
-
-        countries = filtered_countries
-
-        print(f"[filter] countries to scrape after whitelist: {len(countries)}")
-        print(f"[filter] skipped_no_iso={skipped_no_iso}, skipped_not_whitelisted={skipped_not_whitelisted}")
-
-        if TEST_MODE:
-            countries = countries[: max(TEST_LIMIT * 5, TEST_LIMIT)]
-            print(f"TEST_MODE enabled: probing first {len(countries)} country pages")
-
-        window_start = time.time()
-        requests_done_in_window = 0
-
-        for i, country_info in enumerate(countries, start=1):
-            if requests_done_in_window >= MAX_PER_MINUTE:
-                elapsed = time.time() - window_start
-                if elapsed < 60:
-                    sleep_time = 60 - elapsed
-                    print(f"[rate-limit] sleeping {sleep_time:.1f}s")
-                    time.sleep(sleep_time)
-                window_start = time.time()
-                requests_done_in_window = 0
-
-            slug = country_info["slug"]
-            url = country_info["url"]
-            provider_country = country_info["provider_country"]
-
-            if slug in REGIONAL_SLUGS:
-                print(f"Skipping {slug} ({provider_country}) - regional/global offer")
-                continue
-
-            iso2 = country_info["iso2"]
-            iso3 = country_info["iso3"]
-            country_name = country_info["country_name"]
-
-            print(f"\n[{i}/{len(countries)}] Scraping: {slug} | {provider_country} | {iso3}")
-
-            try:
-                usd_rows = scrape_currency(context, page, url, provider_country, "USD")
-                eur_rows = scrape_currency(context, page, url, provider_country, "EUR")
-
-                rows = merge_currency_rows(usd_rows, eur_rows)
-                requests_done_in_window += 1
-
-                if not rows:
-                    print(f"No variants found for {slug}")
-                    polite_sleep()
-                    continue
-
-                allowed_country_count += 1
-
-                for row in rows:
-                    currency = "USD" if row.get("usd_price") is not None else "EUR"
-                    price = row.get(currency.lower() + "_price")
-
-                    output_row = {
-                        "Provider": "airalo",
-                        "ProviderCountry": provider_country,
-                        "ISO": iso2,
-                        "Country": country_name,
-                        "URL": url,
-                        "Plan": row.get("plan"),
-                        "GB": row.get("gb"),
-                        "Days": row.get("days"),
-                        "Price": price,
-                        "Currency": currency,
-                        "SpecialOffer": row.get("special_offer", ""),
-                        "OfferPonder": row.get("offer_ponder", ""),
-                        "PriceDate": date.today().isoformat(),
-                        "ISO3": iso3,
-                        "variant_id": row.get("variant_id") or variant_id_from_fields(
-                            str(row.get("plan", "")),
-                            str(row.get("gb", "")),
-                            row.get("days", ""),
-                        ),
-                        "name": row.get("name", ""),
-                        "eur_price": row.get("eur_price"),
-                        "usd_price": row.get("usd_price"),
-                    }
-
-                    all_current_rows.append(output_row)
-
-                    print(
-                        f"{output_row['ProviderCountry']:24} | "
-                        f"{str(output_row['Plan']):10} | "
-                        f"{str(output_row['GB']):>10} | "
-                        f"{str(output_row['Days']):>3} days | "
-                        f"{output_row['Currency']} {output_row['Price']}"
-                    )
-
-                if TEST_MODE and allowed_country_count >= TEST_LIMIT:
-                    print(f"\nTest mode reached limit of {TEST_LIMIT} allowed countries.")
-                    break
-
+            info = chosen[iso3]
+            country = info["provider_country"]
+            observations = {}
+            for currency in ("USD", "EUR"):
+                try:
+                    set_currency_cookie(contexts[currency], currency)
+                    observations[currency] = scrape_country(pages[currency], info["url"], country, currency)
+                except Exception as exc:
+                    print(f"[country-error] {country} {currency}: {type(exc).__name__}: {exc}", flush=True)
+                    observations[currency] = []
+                    try:
+                        snapshot(pages[currency], country, currency, "error")
+                    except Exception as snap_exc:
+                        print(f"[snapshot-error] {type(snap_exc).__name__}", flush=True)
                 polite_sleep()
-
-            except Exception as e:
-                failed_countries += 1
-                requests_done_in_window += 1
-                print(f"Error scraping {slug} ({provider_country}): {type(e).__name__}: {e}")
-                time.sleep(random.uniform(3.0, 7.0))
-                continue
-
-        context.close()
+            rows = merge_currency_rows(observations["USD"], observations["EUR"])
+            for row in rows:
+                records.append({"Provider":"airalo","ProviderCountry":country,"ISO":info["iso2"],"Country":info["country"],"URL":info["url"],"Plan":row["plan"],"GB":row["gb"],"Days":row["days"],"Price":row["price"],"Currency":row["currency"],"SpecialOffer":row["special_offer"],"OfferPonder":row["offer_ponder"],"PriceDate":date.today().isoformat(),"ISO3":iso3,"variant_id":row["variant_id"],"name":row["name"],"eur_price":row["eur_price"],"usd_price":row["usd_price"]})
+            summary.append({"iso3":iso3,"country":country,"rows":len(rows),"standard":sum(r["plan"]=="Standard" for r in rows),"unlimited":sum(r["plan"]=="Unlimited" for r in rows),"usd":sum(r["usd_price"] is not None for r in rows),"eur":sum(r["eur_price"] is not None for r in rows),"status":"captured" if rows else "empty"})
+            # Persist incrementally even if a later page fails.
+            write_rows_to_csv(records, str(run_dir / "airalo_v3_diagnostic.csv"))
+            (run_dir / "airalo_v3_summary.json").write_text(json.dumps(summary,indent=2),encoding="utf-8")
         browser.close()
-
-    if not all_current_rows:
-        raise RuntimeError("No variants found for any allowed country")
-
-    if TEST_MODE:
-        write_rows_to_csv(all_current_rows, "outputs/diagnostics/airalo_test.csv")
-        return
-
-    # Do not publish an incomplete result or overwrite the previous reference.
-    # The outer pipeline must still perform its own quality checks.
-    min_rows = 800
-    baseline_rows = 0
-    baseline_countries = 0
-    for path in (OUTPUT_CURRENT_CSV, OUTPUT_PREVIOUS_CSV):
-        if os.path.exists(path):
-            with open(path, newline="", encoding="utf-8-sig") as f:
-                old = list(csv.DictReader(f))
-            baseline_rows = max(baseline_rows, len(old))
-            baseline_countries = max(baseline_countries, len({r.get("ISO3") for r in old if r.get("ISO3")}))
-    country_count = len({r["ISO3"] for r in all_current_rows})
-    if (len(all_current_rows) < min_rows or
-            len(all_current_rows) < 0.8 * baseline_rows or
-            country_count < 0.8 * baseline_countries):
-        candidate = "outputs/diagnostics/airalo_rejected_candidate.csv"
-        write_rows_to_csv(all_current_rows, candidate)
-        raise RuntimeError(f"Airalo quality gate: {len(all_current_rows)} rows, {country_count} countries; candidate saved to {candidate}; current/previous preserved")
-    rotate_and_write_csv(all_current_rows, OUTPUT_CURRENT_CSV, OUTPUT_PREVIOUS_CSV)
-
-    print(f"\nCurrent scrape rows: {len(all_current_rows)}")
-    print(f"Current CSV file: {OUTPUT_CURRENT_CSV}")
-    print(f"Previous CSV file: {OUTPUT_PREVIOUS_CSV}")
-    print(
-        f"Summary: scraped_allowed_countries={allowed_country_count}, "
-        f"skipped_not_whitelisted={skipped_not_whitelisted}, "
-        f"skipped_no_iso={skipped_no_iso}, "
-        f"failed_countries={failed_countries}"
-    )
+    write_rows_to_csv(records, str(run_dir / "airalo_v3_diagnostic.csv"))
+    (run_dir / "airalo_v3_summary.json").write_text(json.dumps(summary,indent=2),encoding="utf-8")
+    print(json.dumps(summary,indent=2),flush=True)
+    print("[diagnostic] Production files untouched. Do not run combine or pricing proposals.",flush=True)
+    # Standalone diagnostic execution is successful if artifacts were generated.
+    # A parent workflow must NOT treat this as a production scraper success.
+    if os.environ.get("AIRALO_STANDALONE_DIAGNOSTIC") != "1":
+        raise SystemExit(2)
 
 
 if __name__ == "__main__":

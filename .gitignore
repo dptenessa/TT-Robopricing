@@ -55,6 +55,7 @@ automation/intelligence/*.xlsx
 automation/intelligence/**/*.csv
 automation/intelligence/*.log
 automation/intelligence/events.db
+automation/scrape_airalo_with_playwright_original.py
 
 # Intelligence private configuration
 automation/intelligence/inputs/
