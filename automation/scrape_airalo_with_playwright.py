@@ -33,7 +33,7 @@ OUTPUT_CURRENT_CSV = "scrapes/airalo_current.csv"
 OUTPUT_PREVIOUS_CSV = "scrapes/airalo_previous.csv"
 WHITELIST_XLSX = "inputs/WS_PPG.csv"
 
-TEST_MODE = True  # V3 diagnostic build: do not disable until reviewed.
+TEST_MODE = True  # V4 diagnostic build: do not disable until reviewed.
 DIAGNOSTIC_ISO3 = {"AFG", "ALB", "DEU", "USA", "JPN"}
 DIAGNOSTIC_DIR = Path("outputs/diagnostics/airalo_html")
 TEST_LIMIT = 5
@@ -449,7 +449,10 @@ def dedupe_rows(rows: list[dict]) -> list[dict]:
     return sorted(dedup.values(), key=sort_key)
 
 
+PACKAGE_BUTTON = 'button[data-testid="package-grouped-packages_package-button"]'
+
 CARD_SELECTORS = [
+    PACKAGE_BUTTON,
     '[data-testid="sim-package-card"]',
     '[data-testid*="package-card"]',
     '[data-testid*="package_card"]',
@@ -462,6 +465,8 @@ def snapshot(page, country, requested, stage):
     # browser storage or whole-page embedded application state.
     safe = re.sub(r"[^a-z0-9]+", "_", country.lower()).strip("_")
     path = DIAGNOSTIC_DIR / f"{safe}_{requested}_{stage}.html"
+    if path.exists():
+        path = path.with_name(f"{path.stem}_{time.time_ns()}.html")
     path.parent.mkdir(parents=True, exist_ok=True)
     selector = ','.join(CARD_SELECTORS + ['[role="tab"]', '[role="tabpanel"]'])
     fragments = page.locator(selector).evaluate_all("""els => els.slice(0,100).map(e => {
@@ -495,6 +500,10 @@ def scrape_country(page, url: str, provider_country: str, requested: str) -> lis
     goto_with_retry(page, url)
     accept_cookies(page)
     rows = []
+    try:
+        page.locator(PACKAGE_BUTTON).first.wait_for(state="visible", timeout=6000)
+    except Exception:
+        pass
     labels = get_visible_tab_labels(page)
     print(f"[tabs] {provider_country} {requested}: {labels}", flush=True)
     if "Data" in labels:
@@ -529,20 +538,17 @@ def extract_single_package_from_text(
 
     currency = detect_currency_from_text(raw)
 
-    price = None
-
-    price_patterns = [
-        r"(?:US\$|\$|USD)\s*(\d+(?:[.,]\d+)?)",
-        r"(?:€|EUR)\s*(\d+(?:[.,]\d+)?)",
-    ]
-
-    for pat in price_patterns:
-        m = re.search(pat, raw, flags=re.I)
-        if m:
-            price = float(m.group(1).replace(",", "."))
-            break
-
-    if price is None or currency not in {"USD", "EUR"}:
+    # The current site uses suffix currency, e.g. "5.50 EUR" or "5.50 €".
+    # Legacy prefix notation remains supported; never infer currency from a cookie.
+    number = r"(\d+(?:[.,]\d{1,2})?)"
+    marker = r"(?:US\$|USD|EUR|€|\$)"
+    matches = []
+    for pat in (rf"{marker}\s*{number}(?!\d|[.,]\d)", rf"(?<![\d.,]){number}\s*{marker}"):
+        matches.extend(float(m.group(1).replace(",", ".")) for m in re.finditer(pat, raw, re.I))
+    if not matches or len(set(matches)) != 1 or currency not in {"USD", "EUR"}:
+        return None
+    price = matches[0]
+    if price <= 0:
         return None
 
     days_match = re.search(r"\b(\d+)\s*days?\b", raw, flags=re.I)
@@ -589,26 +595,25 @@ def extract_data_only_rows(page, provider_country: str, url: str) -> list[dict]:
     Avoid broad parent containers because they mix prices/days/GB from multiple cards.
     """
 
-    # Read all candidate labels in one browser call. Prioritize individual
-    # Select controls; use card labels/text as a fallback, not broad parents.
-    candidates = page.locator(','.join(CARD_SELECTORS)).evaluate_all("""els => els.slice(0,150).filter(e=>{
+    # Exact selector verified against the supplied 2026-12-21 HTML snapshots.
+    # Extract the accessible label, which includes data, validity and price.
+    labels = page.locator(PACKAGE_BUTTON).evaluate_all("""els => els.filter(e=>{
       const r=e.getBoundingClientRect(); const s=getComputedStyle(e);
       return r.width>0 && r.height>0 && s.visibility!=='hidden' && !e.closest('[aria-hidden="true"],[hidden]');
-    }).map(e=>({label:e.getAttribute('aria-label')||'',text:e.innerText||'',
-                 select:/select/i.test(e.getAttribute('aria-label')||'')}))""")
-    all_rows = []
-    for item in sorted(candidates, key=lambda x: not x['select']):
-        for raw in [clean(item['label']), clean(item['text'])]:
-            if not raw or re.search(r"\b(calls?|minutes?|sms|texts?)\b", raw, flags=re.I):
-                continue
-            # Avoid parsing containers combining several package prices.
-            if len(re.findall(r"(?:US\$|\$|€)\s*\d", raw)) > 1:
-                continue
-            row = extract_single_package_from_text(raw, provider_country, url)
-            if row:
-                all_rows.append(row)
-                break
-    return dedupe_rows(all_rows)
+    }).map(e=>e.getAttribute('aria-label')||'')""")
+    return parse_package_labels(labels, provider_country, url)
+
+
+def parse_package_labels(labels, provider_country, url):
+    rows = []
+    for label in labels:
+        raw = clean(label)
+        if not raw or re.search(r"\b(calls?|minutes?|sms|texts?)\b", raw, flags=re.I):
+            continue
+        row = extract_single_package_from_text(raw, provider_country, url)
+        if row:
+            rows.append(row)
+    return dedupe_rows(rows)
 
 
 def variant_id_from_fields(plan: str, gb: str, days: int | str) -> str:
@@ -622,7 +627,7 @@ def main() -> None:
     # This is deliberately a diagnostic-only release. Do not write to the
     # production current/previous files or let the orchestrator combine stale data.
     if not TEST_MODE:
-        raise SystemExit("V3 is diagnostic-only; production mode requires review.")
+        raise SystemExit("V4 is diagnostic-only; production mode requires review.")
     allowed_iso3 = load_allowed_iso3(WHITELIST_XLSX)
     DIAGNOSTIC_DIR.mkdir(parents=True, exist_ok=True)
     run_dir = DIAGNOSTIC_DIR.parent
@@ -653,6 +658,9 @@ def main() -> None:
                 try:
                     set_currency_cookie(contexts[currency], currency)
                     observations[currency] = scrape_country(pages[currency], info["url"], country, currency)
+                    if not observations[currency]:
+                        print(f"[retry-empty] {country} {currency}", flush=True)
+                        observations[currency] = scrape_country(pages[currency], info["url"], country, currency)
                 except Exception as exc:
                     print(f"[country-error] {country} {currency}: {type(exc).__name__}: {exc}", flush=True)
                     observations[currency] = []
@@ -666,11 +674,11 @@ def main() -> None:
                 records.append({"Provider":"airalo","ProviderCountry":country,"ISO":info["iso2"],"Country":info["country"],"URL":info["url"],"Plan":row["plan"],"GB":row["gb"],"Days":row["days"],"Price":row["price"],"Currency":row["currency"],"SpecialOffer":row["special_offer"],"OfferPonder":row["offer_ponder"],"PriceDate":date.today().isoformat(),"ISO3":iso3,"variant_id":row["variant_id"],"name":row["name"],"eur_price":row["eur_price"],"usd_price":row["usd_price"]})
             summary.append({"iso3":iso3,"country":country,"rows":len(rows),"standard":sum(r["plan"]=="Standard" for r in rows),"unlimited":sum(r["plan"]=="Unlimited" for r in rows),"usd":sum(r["usd_price"] is not None for r in rows),"eur":sum(r["eur_price"] is not None for r in rows),"status":"captured" if rows else "empty"})
             # Persist incrementally even if a later page fails.
-            write_rows_to_csv(records, str(run_dir / "airalo_v3_diagnostic.csv"))
-            (run_dir / "airalo_v3_summary.json").write_text(json.dumps(summary,indent=2),encoding="utf-8")
+            write_rows_to_csv(records, str(run_dir / "airalo_v4_diagnostic.csv"))
+            (run_dir / "airalo_v4_summary.json").write_text(json.dumps(summary,indent=2),encoding="utf-8")
         browser.close()
-    write_rows_to_csv(records, str(run_dir / "airalo_v3_diagnostic.csv"))
-    (run_dir / "airalo_v3_summary.json").write_text(json.dumps(summary,indent=2),encoding="utf-8")
+    write_rows_to_csv(records, str(run_dir / "airalo_v4_diagnostic.csv"))
+    (run_dir / "airalo_v4_summary.json").write_text(json.dumps(summary,indent=2),encoding="utf-8")
     print(json.dumps(summary,indent=2),flush=True)
     print("[diagnostic] Production files untouched. Do not run combine or pricing proposals.",flush=True)
     # Standalone diagnostic execution is successful if artifacts were generated.
