@@ -126,3 +126,11 @@ jobs:
             outputs/diagnostics/scrape_status_latest.csv
             outputs/diagnostics/scrape_status_history/*.csv
             outputs/diagnostics/logs/*.log
+
+      - name: Upload Airalo diagnostics
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: airalo-full-diagnostics
+          path: outputs/diagnostics/
+          retention-days: 7
