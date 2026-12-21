@@ -129,7 +129,7 @@ jobs:
 
       - name: Upload Airalo diagnostics
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: airalo-full-diagnostics
           path: outputs/diagnostics/
