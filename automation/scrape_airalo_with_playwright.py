@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import csv
+from concurrent.futures import ThreadPoolExecutor
+from collections import deque
+from threading import Lock
 import json
 from pathlib import Path
 import os
@@ -33,7 +36,12 @@ OUTPUT_CURRENT_CSV = "scrapes/airalo_current.csv"
 OUTPUT_PREVIOUS_CSV = "scrapes/airalo_previous.csv"
 WHITELIST_XLSX = "inputs/WS_PPG.csv"
 
-TEST_MODE = True  # V4 diagnostic build: do not disable until reviewed.
+TEST_MODE = os.environ.get("AIRALO_TEST_MODE", "0") == "1"
+MIN_ROWS = 800
+MIN_BASELINE_RATIO = 0.80
+MIN_DISCOVERED_COUNTRY_RATIO = 0.90
+MIN_PAIRED_RATIO = 0.95
+RUN_BUDGET_SECONDS = 52 * 60
 DIAGNOSTIC_ISO3 = {"AFG", "ALB", "DEU", "USA", "JPN"}
 DIAGNOSTIC_DIR = Path("outputs/diagnostics/airalo_html")
 TEST_LIMIT = 5
@@ -252,8 +260,6 @@ def accept_cookies(page) -> bool:
         'button:has-text("Allow all")',
     ]
 
-    human_wait(page, 800, 1600)
-
     for sel in selectors:
         try:
             loc = page.locator(sel)
@@ -461,6 +467,13 @@ CARD_SELECTORS = [
 
 
 def snapshot(page, country, requested, stage):
+    try:
+        _snapshot(page, country, requested, stage)
+    except Exception as exc:
+        print(f"[snapshot-error] {type(exc).__name__}", flush=True)
+
+
+def _snapshot(page, country, requested, stage):
     # Capture only public package/tab markup, not scripts, cookies, forms,
     # browser storage or whole-page embedded application state.
     safe = re.sub(r"[^a-z0-9]+", "_", country.lower()).strip("_")
@@ -484,14 +497,22 @@ def snapshot(page, country, requested, stage):
 
 
 def wait_for_packages(page, country, url, expected=None, seconds=4):
-    deadline = time.monotonic() + seconds
+    # Keep the largest observed set; return early only after stable observations.
+    start = time.monotonic()
+    deadline = start + seconds
     best = []
+    previous = None
+    stable = 0
     while True:
         rows = extract_data_only_rows(page, country, url)
         matching = [r for r in rows if expected is None or r['plan'] == expected]
-        if len(matching) > len(best):
+        signature = tuple(sorted((r['plan'], str(r['gb']), r['days'], r['currency'], r['price']) for r in matching))
+        if len(matching) >= len(best):
             best = matching
-        if time.monotonic() >= deadline:
+        stable = stable + 1 if signature and signature == previous else 0
+        previous = signature
+        now = time.monotonic()
+        if (stable >= 2 and now - start >= 1.0 and len(matching) == len(best)) or now >= deadline:
             return best
         page.wait_for_timeout(500)
 
@@ -499,7 +520,6 @@ def wait_for_packages(page, country, url, expected=None, seconds=4):
 def scrape_country(page, url: str, provider_country: str, requested: str) -> list[dict]:
     goto_with_retry(page, url)
     accept_cookies(page)
-    rows = []
     try:
         page.locator(PACKAGE_BUTTON).first.wait_for(state="visible", timeout=6000)
     except Exception:
@@ -508,20 +528,23 @@ def scrape_country(page, url: str, provider_country: str, requested: str) -> lis
     print(f"[tabs] {provider_country} {requested}: {labels}", flush=True)
     if "Data" in labels:
         click_airalo_tab_by_label(page, "Data")
-    rows.extend(wait_for_packages(page, provider_country, url, seconds=3))
-    snapshot(page, provider_country, requested, "default")
+    rows = wait_for_packages(page, provider_country, url, seconds=3)
+    if TEST_MODE or not rows:
+        snapshot(page, provider_country, requested, "default")
     labels = get_visible_tab_labels(page)
     for label, plan in [("Fixed data", "Standard"), ("Standard", "Standard"), ("Unlimited", "Unlimited")]:
         if label not in labels:
             continue
+        found = []
         if click_airalo_tab_by_label(page, label):
             found = wait_for_packages(page, provider_country, url, expected=plan)
             rows.extend(found)
-            print(f"[tab-result] {provider_country} {requested} {label}: {len(found)}", flush=True)
-        else:
-            print(f"[tab-failed] {provider_country} {requested} {label}", flush=True)
-        snapshot(page, provider_country, requested, label.lower().replace(' ', '_'))
+        print(f"[tab-result] {provider_country} {requested} {label}: {len(found)}", flush=True)
+        if TEST_MODE or not found:
+            snapshot(page, provider_country, requested, label.lower().replace(' ', '_'))
     rows = dedupe_rows(rows)
+    if not any(r['currency'] == requested for r in rows):
+        snapshot(page, provider_country, requested, "currency_mismatch")
     print(f"[extract] {provider_country} requested={requested} USD={sum(r['currency']=='USD' for r in rows)} EUR={sum(r['currency']=='EUR' for r in rows)}", flush=True)
     return rows
 
@@ -623,68 +646,227 @@ def variant_id_from_fields(plan: str, gb: str, days: int | str) -> str:
     return f"{plan_slug}-{gb_slug}-{days_slug}"
 
 
+def read_baseline(path):
+    try:
+        with open(path, newline="", encoding="utf-8-sig") as handle:
+            rows = list(csv.DictReader(handle))
+        return len(rows), len({r.get("ISO3") for r in rows if r.get("ISO3")})
+    except FileNotFoundError:
+        return 0, 0
+
+
+def quality_errors(records, discovered, baseline, finished):
+    total = len(records)
+    countries = len({r["ISO3"] for r in records if r["usd_price"] is not None})
+    usd = sum(r["usd_price"] is not None for r in records)
+    paired = sum(r["usd_price"] is not None and r["eur_price"] is not None for r in records)
+    errors = []
+    if not finished:
+        errors.append("first pass did not finish within runtime budget")
+    if usd < MIN_ROWS or usd < MIN_BASELINE_RATIO * baseline[0]:
+        errors.append(f"USD rows {usd} below minimum/historical coverage (baseline={baseline[0]})")
+    if countries < MIN_BASELINE_RATIO * baseline[1] or countries < MIN_DISCOVERED_COUNTRY_RATIO * discovered:
+        errors.append(f"USD country coverage {countries}/{discovered} (baseline={baseline[1]})")
+    if not total or paired / total < MIN_PAIRED_RATIO:
+        errors.append(f"paired USD/EUR coverage {paired}/{total} below {MIN_PAIRED_RATIO:.0%}")
+    return errors
+
+
+def publish_rows(records, baseline):
+    # Preserve the historical USD-primary contract. Never label EUR as USD.
+    rows = [r for r in records if r["usd_price"] is not None]
+    for r in rows:
+        r["Price"] = r["usd_price"]
+        r["Currency"] = "USD"
+    tmp = OUTPUT_CURRENT_CSV + ".tmp"
+    write_rows_to_csv(rows, tmp)
+    current = read_baseline(OUTPUT_CURRENT_CSV)
+    previous = read_baseline(OUTPUT_PREVIOUS_CSV)
+    # Do not replace a stronger previous baseline with an already degraded current file.
+    if (current[0] >= MIN_ROWS and current[0] >= MIN_BASELINE_RATIO * previous[0]
+            and current[1] >= MIN_BASELINE_RATIO * previous[1]):
+        ensure_parent_dir(OUTPUT_PREVIOUS_CSV)
+        import shutil
+        prev_tmp = OUTPUT_PREVIOUS_CSV + ".tmp"
+        shutil.copyfile(OUTPUT_CURRENT_CSV, prev_tmp)
+        os.replace(prev_tmp, OUTPUT_PREVIOUS_CSV)
+    os.replace(tmp, OUTPUT_CURRENT_CSV)
+    print(f"[publish] {len(rows)} rows; historical baseline {baseline}", flush=True)
+
+
+def missing_currencies(observations):
+    rows = merge_currency_rows(observations, [])
+    if not rows:
+        return ["USD", "EUR"]
+    return [c for c in ("USD", "EUR") if any(r[c.lower()+"_price"] is None for r in rows)]
+
+
 def main() -> None:
-    # This is deliberately a diagnostic-only release. Do not write to the
-    # production current/previous files or let the orchestrator combine stale data.
-    if not TEST_MODE:
-        raise SystemExit("V4 is diagnostic-only; production mode requires review.")
+    deadline = time.monotonic() + RUN_BUDGET_SECONDS
     allowed_iso3 = load_allowed_iso3(WHITELIST_XLSX)
     DIAGNOSTIC_DIR.mkdir(parents=True, exist_ok=True)
     run_dir = DIAGNOSTIC_DIR.parent
+    old = [read_baseline(OUTPUT_CURRENT_CSV), read_baseline(OUTPUT_PREVIOUS_CSV)]
+    baseline = tuple(max(x[i] for x in old) for i in (0, 1))
+    print(f"[V5] test={TEST_MODE}, baseline={baseline}, budget={RUN_BUDGET_SECONDS}s", flush=True)
+    chosen = {}
+    observations = {}
+    attempted = set()
     records = []
     summary = []
-    with sync_playwright() as p:
-        browser = p.chromium.launch(headless=not HEADED)
-        # Separate contexts avoid carrying site state from USD into EUR.
-        contexts = {c: browser.new_context(viewport={"width":1440,"height":1400}, locale="en-US") for c in ("USD", "EUR")}
-        pages = {c: ctx.new_page() for c,ctx in contexts.items()}
-        for c,page in pages.items():
-            setup_page(page)
-            set_currency_cookie(contexts[c], c)
-        countries = get_country_links(pages["USD"])
-        chosen = {}
-        for info in countries:
-            identity = resolve_country(info["provider_country"], WHITELIST_XLSX)
-            if identity and identity["iso3"] in DIAGNOSTIC_ISO3 and identity["iso3"] in allowed_iso3:
-                chosen.setdefault(identity["iso3"], dict(info, **identity))
-        for iso3 in sorted(DIAGNOSTIC_ISO3):
-            if iso3 not in chosen:
-                summary.append({"iso3":iso3,"status":"not_discovered_or_not_allowed"})
-                continue
-            info = chosen[iso3]
+
+    def persist():
+        records.clear()
+        summary.clear()
+        for iso3, info in chosen.items():
             country = info["provider_country"]
-            observations = {}
-            for currency in ("USD", "EUR"):
-                try:
-                    set_currency_cookie(contexts[currency], currency)
-                    observations[currency] = scrape_country(pages[currency], info["url"], country, currency)
-                    if not observations[currency]:
-                        print(f"[retry-empty] {country} {currency}", flush=True)
-                        observations[currency] = scrape_country(pages[currency], info["url"], country, currency)
-                except Exception as exc:
-                    print(f"[country-error] {country} {currency}: {type(exc).__name__}: {exc}", flush=True)
-                    observations[currency] = []
-                    try:
-                        snapshot(pages[currency], country, currency, "error")
-                    except Exception as snap_exc:
-                        print(f"[snapshot-error] {type(snap_exc).__name__}", flush=True)
-                polite_sleep()
-            rows = merge_currency_rows(observations["USD"], observations["EUR"])
+            rows = merge_currency_rows(observations.get(iso3, []), [])
             for row in rows:
-                records.append({"Provider":"airalo","ProviderCountry":country,"ISO":info["iso2"],"Country":info["country"],"URL":info["url"],"Plan":row["plan"],"GB":row["gb"],"Days":row["days"],"Price":row["price"],"Currency":row["currency"],"SpecialOffer":row["special_offer"],"OfferPonder":row["offer_ponder"],"PriceDate":date.today().isoformat(),"ISO3":iso3,"variant_id":row["variant_id"],"name":row["name"],"eur_price":row["eur_price"],"usd_price":row["usd_price"]})
-            summary.append({"iso3":iso3,"country":country,"rows":len(rows),"standard":sum(r["plan"]=="Standard" for r in rows),"unlimited":sum(r["plan"]=="Unlimited" for r in rows),"usd":sum(r["usd_price"] is not None for r in rows),"eur":sum(r["eur_price"] is not None for r in rows),"status":"captured" if rows else "empty"})
-            # Persist incrementally even if a later page fails.
-            write_rows_to_csv(records, str(run_dir / "airalo_v4_diagnostic.csv"))
-            (run_dir / "airalo_v4_summary.json").write_text(json.dumps(summary,indent=2),encoding="utf-8")
-        browser.close()
-    write_rows_to_csv(records, str(run_dir / "airalo_v4_diagnostic.csv"))
-    (run_dir / "airalo_v4_summary.json").write_text(json.dumps(summary,indent=2),encoding="utf-8")
-    print(json.dumps(summary,indent=2),flush=True)
-    print("[diagnostic] Production files untouched. Do not run combine or pricing proposals.",flush=True)
-    # Standalone diagnostic execution is successful if artifacts were generated.
-    # A parent workflow must NOT treat this as a production scraper success.
-    if os.environ.get("AIRALO_STANDALONE_DIAGNOSTIC") != "1":
-        raise SystemExit(2)
+                records.append({"Provider":"airalo","ProviderCountry":country,"ISO":info["iso2"],"Country":info["country"],"URL":info["url"],"Plan":row["plan"],"GB":row["gb"],"Days":row["days"],"Price":row["price"],"Currency":row["currency"],"SpecialOffer":row["special_offer"],"OfferPonder":row["offer_ponder"],"PriceDate":os.environ.get("SCRAPE_RUN_DATE") or date.today().isoformat(),"ISO3":iso3,"variant_id":row["variant_id"],"name":row["name"],"eur_price":row["eur_price"],"usd_price":row["usd_price"]})
+            summary.append({"iso3":iso3,"country":country,"rows":len(rows),"standard":sum(r["plan"]=="Standard" for r in rows),"unlimited":sum(r["plan"]=="Unlimited" for r in rows),"usd":sum(r["usd_price"] is not None for r in rows),"eur":sum(r["eur_price"] is not None for r in rows),"paired":sum(r["usd_price"] is not None and r["eur_price"] is not None for r in rows),"status":"captured" if rows else ("empty" if iso3 in attempted else "not_attempted")})
+        write_rows_to_csv(records, str(run_dir / "airalo_v5_candidate.csv"))
+        (run_dir / "airalo_v5_summary.json").write_text(json.dumps(summary,indent=2),encoding="utf-8")
+
+    # Each Playwright sync session stays on its own worker thread. Two workers
+    # maximum (one per currency); never share a Playwright object across threads.
+    workers = {c: ThreadPoolExecutor(max_workers=1, thread_name_prefix=c) for c in ("USD", "EUR")}
+    sessions = {}
+    request_times = deque()
+    rate_lock = Lock()
+
+    def reserve_navigation():
+        while True:
+            with rate_lock:
+                now = time.monotonic()
+                if now >= deadline:
+                    return False
+                while request_times and now - request_times[0] >= 60:
+                    request_times.popleft()
+                if len(request_times) < MAX_PER_MINUTE:
+                    request_times.append(now)
+                    return True
+                delay = min(60 - (now - request_times[0]), deadline - now)
+            time.sleep(max(0.01, delay))
+
+    def open_session(currency):
+        p = sync_playwright().start()
+        browser = None
+        try:
+            browser = p.chromium.launch(headless=not HEADED)
+            context = browser.new_context(viewport={"width":1440,"height":1400}, locale="en-US")
+            page = context.new_page()
+            setup_page(page)
+            set_currency_cookie(context, currency)
+            sessions[currency] = (p, browser, context, page)
+        except Exception:
+            if browser is not None:
+                browser.close()
+            p.stop()
+            raise
+
+    def close_session(currency):
+        session = sessions.get(currency)
+        if session is not None:
+            p, browser, context, page = session
+            try:
+                browser.close()
+            finally:
+                p.stop()
+
+    def discover():
+        if not reserve_navigation():
+            raise RuntimeError("Airalo discovery runtime budget exhausted")
+        return get_country_links(sessions["USD"][3])
+
+    def visit(iso3, currency):
+        if not reserve_navigation():
+            return False, []
+        info = chosen[iso3]
+        country = info["provider_country"]
+        _, _, context, page = sessions[currency]
+        found = []
+        try:
+            set_currency_cookie(context, currency)
+            found = scrape_country(page, info["url"], country, currency)
+        except Exception as exc:
+            print(f"[country-error] {country} {currency}: {type(exc).__name__}: {exc}", flush=True)
+            try:
+                snapshot(page, country, currency, "error")
+            except Exception as snap_exc:
+                print(f"[snapshot-error] {type(snap_exc).__name__}", flush=True)
+        polite_sleep()
+        return True, found
+
+    def collect(iso3, currencies):
+        if time.monotonic() >= deadline:
+            return False
+        tasks = [workers[c].submit(visit, iso3, c) for c in currencies]
+        complete = True
+        for task in tasks:
+            ran, found = task.result()
+            complete = complete and ran
+            observations.setdefault(iso3, []).extend(found)
+        return complete
+
+    finished = False
+    try:
+        starts = [workers[c].submit(open_session, c) for c in workers]
+        for task in starts:
+            task.result()
+        for info in workers["USD"].submit(discover).result():
+            if info["slug"] in REGIONAL_SLUGS:
+                continue
+            identity = resolve_country(info["provider_country"], WHITELIST_XLSX)
+            if identity and identity["iso3"] in allowed_iso3 and (not TEST_MODE or identity["iso3"] in DIAGNOSTIC_ISO3):
+                chosen.setdefault(identity["iso3"], dict(info, **identity))
+        print(f"[filter] countries to scrape: {len(chosen)}", flush=True)
+
+        # First pass across the portfolio, with two currency visits in parallel.
+        for i, iso3 in enumerate(chosen, 1):
+            print(f"[country] {i}/{len(chosen)} {iso3}", flush=True)
+            if not collect(iso3, ("USD", "EUR")):
+                break
+            attempted.add(iso3)
+            if i % 10 == 0:
+                persist()
+        persist()
+        finished = len(attempted) == len(chosen)
+        # Retry only missing currencies, preserving successful observations.
+        for retry in range(2):
+            if not finished or time.monotonic() >= deadline:
+                break
+            pending = [iso3 for iso3 in chosen if missing_currencies(observations.get(iso3, []))]
+            if not pending:
+                break
+            pending.sort(key=lambda iso3: bool(observations.get(iso3)))
+            print(f"[retry {retry+1}] {len(pending)} countries with missing currencies", flush=True)
+            for i, iso3 in enumerate(pending, 1):
+                currencies = missing_currencies(observations.get(iso3, []))
+                if currencies and not collect(iso3, currencies):
+                    break
+                if i % 10 == 0:
+                    persist()
+            persist()
+    finally:
+        closes = [workers[c].submit(close_session, c) for c in workers]
+        for task in closes:
+            try:
+                task.result()
+            except Exception as exc:
+                print(f"[close-error] {type(exc).__name__}", flush=True)
+        for worker in workers.values():
+            worker.shutdown(wait=True)
+    persist()
+    print(f"[summary] rows={len(records)} countries={len({r['ISO3'] for r in records})} paired={sum(r['usd_price'] is not None and r['eur_price'] is not None for r in records)}", flush=True)
+    if TEST_MODE:
+        print("[diagnostic] Production files untouched.", flush=True)
+        if os.environ.get("AIRALO_STANDALONE_DIAGNOSTIC") != "1":
+            raise SystemExit(2)
+        return
+    errors = quality_errors(records, len(chosen), baseline, finished)
+    if errors:
+        raise RuntimeError("Airalo quality gate: " + "; ".join(errors) + "; current/previous preserved; candidate saved")
+    publish_rows(records, baseline)
 
 
 if __name__ == "__main__":
