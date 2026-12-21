@@ -472,12 +472,12 @@ class PricingTimeline:
             )
 
     def replace_key_date_overrides(self, key_date: str, groups: list[dict[str, Any]]) -> int:
-        """Atomically replace editor overrides for one date, retaining their audit rows."""
+        """Atomically replace editor overrides for one target date."""
         total = 0
         with self._connect() as con:
             con.execute("BEGIN IMMEDIATE")
             rows = con.execute(
-                "SELECT id,metadata_json FROM pricing_change_sets WHERE source='editor_date' AND undone_at=''"
+                "SELECT id,metadata_json FROM pricing_change_sets WHERE source='editor_date'"
             ).fetchall()
             known_row_keys = {row[0] for row in con.execute("SELECT row_key FROM pricing_baseline_rows").fetchall()}
             for row in rows:
@@ -486,10 +486,8 @@ class PricingTimeline:
                 except ValueError:
                     metadata = {}
                 if metadata.get("key_date") == key_date:
-                    con.execute(
-                        "UPDATE pricing_change_sets SET undone_at=? WHERE id=?",
-                        (datetime.now().isoformat(timespec="seconds"), row["id"]),
-                    )
+                    con.execute("DELETE FROM pricing_changes WHERE change_set_id=?", (row["id"],))
+                    con.execute("DELETE FROM pricing_change_sets WHERE id=?", (row["id"],))
             for group in groups:
                 fields = group.get("fields", [])
                 if not fields:
@@ -662,6 +660,8 @@ class PricingTimeline:
                             "_ManualPALinks": "manual_pa_links",
                         }[field]
                         item[promo_field] = json.loads(change["new_value_json"])
+                    elif field == "IsPartnerExportBlocked":
+                        item["is_partner_export_blocked"] = json.loads(change["new_value_json"])
             result = list(grouped.values())
         return result
 

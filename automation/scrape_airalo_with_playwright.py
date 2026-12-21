@@ -195,26 +195,19 @@ def setup_page(page) -> None:
 
 
 def goto_with_retry(page, url: str, tries: int = 3) -> None:
-    last_err: Optional[Exception] = None
-
+    last_err = None
     for attempt in range(tries):
         try:
-            page.goto(url, wait_until="domcontentloaded", timeout=60000)
-
-            try:
-                page.locator("body").wait_for(state="visible", timeout=10000)
-            except Exception:
-                pass
-
-            human_wait(page, 300, 700)
+            response = page.goto(url, wait_until="domcontentloaded", timeout=60000)
+            if response and response.status >= 400:
+                raise RuntimeError(f"HTTP {response.status}")
+            page.locator("body").wait_for(state="visible", timeout=10000)
             return
-
-        except Exception as e:
-            last_err = e
+        except Exception as exc:
+            last_err = exc
             if attempt < tries - 1:
-                time.sleep(random.uniform(1.0, 2.0))
-
-    raise RuntimeError(f"Failed to load {url} after {tries} tries: {last_err}")
+                time.sleep(3 * (attempt + 1))
+    raise RuntimeError(f"Failed to load {url}: {last_err}")
 
 
 def get_visible_tab_labels(page) -> list[str]:
@@ -224,7 +217,7 @@ def get_visible_tab_labels(page) -> list[str]:
         tabs = page.locator('button[role="tab"]')
         for i in range(tabs.count()):
             txt = clean(tabs.nth(i).inner_text(timeout=1000))
-            if txt:
+            if txt and tabs.nth(i).is_visible():
                 labels.append(txt)
     except Exception:
         pass
@@ -241,8 +234,11 @@ def click_airalo_tab_by_label(page, label: str) -> bool:
             txt = clean(tab.inner_text(timeout=1000))
 
             if txt.lower() == label.lower():
-                tab.click(timeout=5000, force=True)
-                human_wait(page, 400, 900)
+                tab.click(timeout=10000)
+                if tab.get_attribute("aria-selected") is not None:
+                    from playwright.sync_api import expect
+                    expect(tab).to_have_attribute("aria-selected", "true", timeout=10000)
+                human_wait(page, 800, 1200)
                 return True
 
     except Exception:
@@ -307,6 +303,10 @@ def get_country_links(page) -> list[dict[str, str]]:
     goto_with_retry(page, COUNTRIES_URL)
     accept_cookies(page)
 
+    try:
+        page.locator('a[href$="-esim"]').first.wait_for(state="attached", timeout=20000)
+    except Exception:
+        pass
     html = page.content()
     soup = BeautifulSoup(html, "html.parser")
 
@@ -361,7 +361,7 @@ def detect_currency_from_text(text: str) -> str:
         return "USD"
     if "EUR" in upper or "€" in text:
         return "EUR"
-    return CURRENCY
+    return "UNKNOWN"
 
 
 def make_row(
@@ -397,26 +397,18 @@ def make_row(
 
 def merge_currency_rows(usd_rows: list[dict], eur_rows: list[dict]) -> list[dict]:
     merged = {}
-
-    for row in usd_rows:
+    for row in usd_rows + eur_rows:
+        currency = row.get("currency")
+        if currency not in {"USD", "EUR"}:
+            continue
         key = (row["plan"], str(row["gb"]), int(row["days"]))
-        merged[key] = row.copy()
-        merged[key]["usd_price"] = row["price"]
-        merged[key]["eur_price"] = None
-        merged[key]["currency"] = "USD"
-        merged[key]["price"] = row["price"]
-
-    for row in eur_rows:
-        key = (row["plan"], str(row["gb"]), int(row["days"]))
-
         if key not in merged:
-            merged[key] = row.copy()
-            merged[key]["usd_price"] = None
-
-        merged[key]["eur_price"] = row["price"]
-
+            merged[key] = dict(row, usd_price=None, eur_price=None)
+        target = merged[key]
+        target[currency.lower() + "_price"] = row["price"]
+        if currency == "USD":
+            target.update(price=row["price"], currency="USD")
     return dedupe_rows(list(merged.values()))
-
 
 
 def dedupe_rows(rows: list[dict]) -> list[dict]:
@@ -459,65 +451,80 @@ def dedupe_rows(rows: list[dict]) -> list[dict]:
     return sorted(dedup.values(), key=sort_key)
 
 
+def wait_for_packages(page, provider_country, url, expected_plan=None, timeout_s=15):
+    # Require parseable cards, not merely a loaded document. Two consecutive
+    # identical readings reduce the risk of capturing a partially rendered list.
+    deadline = time.monotonic() + timeout_s
+    previous = None
+    while time.monotonic() < deadline:
+        rows = extract_data_only_rows(page, provider_country, url)
+        if expected_plan:
+            rows = [r for r in rows if r["plan"] == expected_plan]
+        signature = tuple((r["plan"], r["gb"], r["days"], r["currency"], r["price"]) for r in rows)
+        if rows and signature == previous:
+            return rows
+        previous = signature
+        page.wait_for_timeout(650)
+    return []
+
+
 def scrape_country(page, url: str, provider_country: str) -> list[dict]:
     goto_with_retry(page, url)
     accept_cookies(page)
-
-    rows: list[dict] = []
-    standard_rows = []
-    unlimited_rows = []
-
-    tab_labels = get_visible_tab_labels(page)
-    print(f"[tabs] {provider_country}: {tab_labels}")
-
-    has_standard_unlimited = (
-        "Standard" in tab_labels
-        and "Unlimited" in tab_labels
-    )
-
-    if has_standard_unlimited:
-        if click_airalo_tab_by_label(page, "Standard"):
-            standard_rows = extract_data_only_rows(page, provider_country, url)
-            for r in standard_rows:
-                r["plan"] = "Standard"
-            rows.extend(standard_rows)
-
-        if click_airalo_tab_by_label(page, "Unlimited"):
-            unlimited_rows = extract_data_only_rows(page, provider_country, url)
-            for r in unlimited_rows:
-                r["plan"] = "Unlimited"
-                r["gb"] = "Unlimited"
-            rows.extend(unlimited_rows)
-
-        print(
-            f"[extract] {provider_country}: "
-            f"standard={len(standard_rows)}, unlimited={len(unlimited_rows)}"
-        )
-
+    # Wait for the data tabs to hydrate before interpreting the default panel.
+    try:
+        page.get_by_role("tab", name=re.compile(r"^(Data|Fixed data|Standard|Unlimited)$", re.I)).first.wait_for(state="visible", timeout=12000)
+    except Exception:
+        pass
+    labels = get_visible_tab_labels(page)
+    if any(label.lower() == "data" for label in labels):
+        if not click_airalo_tab_by_label(page, "Data"):
+            return []
+    # Nested plan tabs may appear after selecting Data.
+    page.wait_for_timeout(1000)
+    labels = get_visible_tab_labels(page)
+    print(f"[tabs] {provider_country}: {labels}")
+    rows = []
+    fixed = next((x for x in labels if x.lower() in {"fixed data", "standard"}), None)
+    unlimited = next((x for x in labels if x.lower() == "unlimited"), None)
+    if fixed or unlimited:
+        for label, plan in ((fixed, "Standard"), (unlimited, "Unlimited")):
+            if label is None:
+                continue
+            if not click_airalo_tab_by_label(page, label):
+                raise RuntimeError(f"Could not select {label}")
+            extracted = wait_for_packages(page, provider_country, url, plan)
+            if not extracted:
+                raise RuntimeError(f"No parseable {label} packages")
+            rows.extend(extracted)
     else:
-        # Example: tabs are Data / Data+Voice+SMS.
-        # We only want the Data tab/content.
-        if "Data" in tab_labels:
-            click_airalo_tab_by_label(page, "Data")
-
-        data_rows = extract_data_only_rows(page, provider_country, url)
-        for r in data_rows:
-            if r.get("gb") == "Unlimited":
-                r["plan"] = "Unlimited"
-            else:
-                r["plan"] = "Standard"
-
-        rows.extend(data_rows)
-        print(f"[extract] {provider_country}: data={len(data_rows)}")
-
-    if not rows:
-        debug_file = f"scrapes/airalo_debug_{provider_country.lower().replace(' ', '_')}.html"
-        ensure_parent_dir(debug_file)
-        with open(debug_file, "w", encoding="utf-8") as f:
-            f.write(page.content())
-        print(f"[debug] wrote {debug_file}")
-
+        rows = wait_for_packages(page, provider_country, url)
+    print(f"[extract] {provider_country}: rows={len(rows)}")
     return dedupe_rows(rows)
+
+
+def scrape_currency(context, page, url, provider_country, currency, tries=2):
+    for attempt in range(1, tries + 1):
+        try:
+            set_currency_cookie(context, currency)
+            rows = scrape_country(page, url, provider_country)
+            matching = [r for r in rows if r["currency"] == currency]
+            if matching and len(matching) == len(rows):
+                return matching
+            print(f"[retry] {provider_country} {currency}: {len(matching)}/{len(rows)} matching currency rows")
+        except Exception as exc:
+            print(f"[retry] {provider_country} {currency}: {type(exc).__name__}: {exc}")
+        slug = re.sub(r"[^a-z0-9]+", "_", provider_country.lower()).strip("_")
+        debug_file = f"outputs/diagnostics/airalo_html/{slug}_{currency}_{attempt}.html"
+        try:
+            ensure_parent_dir(debug_file)
+            with open(debug_file, "w", encoding="utf-8") as f:
+                f.write(page.content())
+        except Exception as exc:
+            print(f"[debug] could not save HTML: {exc}")
+        if attempt < tries:
+            time.sleep(3)
+    return []
 
 
 def extract_single_package_from_text(
@@ -545,7 +552,7 @@ def extract_single_package_from_text(
             price = float(m.group(1).replace(",", "."))
             break
 
-    if price is None:
+    if price is None or currency not in {"USD", "EUR"}:
         return None
 
     days_match = re.search(r"\b(\d+)\s*days?\b", raw, flags=re.I)
@@ -618,7 +625,7 @@ def extract_data_only_rows(page, provider_country: str, url: str) -> list[dict]:
 
                     raw = clean(item.get_attribute("aria-label") or "")
 
-                    if not raw:
+                    if not raw or not re.search(r"(?:USD|EUR|US\$|\$|€)\s*\d", raw, re.I):
                         raw = clean(item.inner_text(timeout=1000))
 
                     if not raw:
@@ -663,7 +670,6 @@ def main() -> None:
 
     with sync_playwright() as p:
         browser = p.chromium.launch(
-            channel="chrome",
             headless=not HEADED,
             args=["--no-proxy-server"],
         )
@@ -753,11 +759,8 @@ def main() -> None:
             print(f"\n[{i}/{len(countries)}] Scraping: {slug} | {provider_country} | {iso3}")
 
             try:
-                set_currency_cookie(context, "USD")
-                usd_rows = scrape_country(page, url, provider_country)
-
-                set_currency_cookie(context, "EUR")
-                eur_rows = scrape_country(page, url, provider_country)
+                usd_rows = scrape_currency(context, page, url, provider_country, "USD")
+                eur_rows = scrape_currency(context, page, url, provider_country, "EUR")
 
                 rows = merge_currency_rows(usd_rows, eur_rows)
                 requests_done_in_window += 1
@@ -770,8 +773,8 @@ def main() -> None:
                 allowed_country_count += 1
 
                 for row in rows:
-                    currency = "USD"
-                    price = row.get("usd_price") or row.get("price")
+                    currency = "USD" if row.get("usd_price") is not None else "EUR"
+                    price = row.get(currency.lower() + "_price")
 
                     output_row = {
                         "Provider": "airalo",
@@ -827,6 +830,28 @@ def main() -> None:
     if not all_current_rows:
         raise RuntimeError("No variants found for any allowed country")
 
+    if TEST_MODE:
+        write_rows_to_csv(all_current_rows, "outputs/diagnostics/airalo_test.csv")
+        return
+
+    # Do not publish an incomplete result or overwrite the previous reference.
+    # The outer pipeline must still perform its own quality checks.
+    min_rows = 800
+    baseline_rows = 0
+    baseline_countries = 0
+    for path in (OUTPUT_CURRENT_CSV, OUTPUT_PREVIOUS_CSV):
+        if os.path.exists(path):
+            with open(path, newline="", encoding="utf-8-sig") as f:
+                old = list(csv.DictReader(f))
+            baseline_rows = max(baseline_rows, len(old))
+            baseline_countries = max(baseline_countries, len({r.get("ISO3") for r in old if r.get("ISO3")}))
+    country_count = len({r["ISO3"] for r in all_current_rows})
+    if (len(all_current_rows) < min_rows or
+            len(all_current_rows) < 0.8 * baseline_rows or
+            country_count < 0.8 * baseline_countries):
+        candidate = "outputs/diagnostics/airalo_rejected_candidate.csv"
+        write_rows_to_csv(all_current_rows, candidate)
+        raise RuntimeError(f"Airalo quality gate: {len(all_current_rows)} rows, {country_count} countries; candidate saved to {candidate}; current/previous preserved")
     rotate_and_write_csv(all_current_rows, OUTPUT_CURRENT_CSV, OUTPUT_PREVIOUS_CSV)
 
     print(f"\nCurrent scrape rows: {len(all_current_rows)}")

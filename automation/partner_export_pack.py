@@ -194,6 +194,14 @@ def _below_cost_mask(df: pd.DataFrame) -> pd.Series:
     AllowBelowCost is the explicit commercial override.  Recompute blocking
     from those fields instead of trusting cached Excel formula values.
     """
+    # An explicit editor block is independent of the cost-floor decision.
+    # In particular, AllowBelowCost must never make a red-dot row exportable.
+    explicitly_blocked = (
+        _bool_series(df["IsPartnerExportBlocked"])
+        if "IsPartnerExportBlocked" in df.columns
+        else pd.Series(False, index=df.index)
+    )
+
     if "AllowBelowCost" in df.columns:
         factual_masks = []
         for col in ("USD_IsBelowCostFloor", "EUR_IsBelowCostFloor", "IsBelowCostFloor", "IsBelowCalculatedCostFloor", "Is_Below_Cost_Floor"):
@@ -203,10 +211,10 @@ def _below_cost_mask(df: pd.DataFrame) -> pd.Series:
             factual = factual_masks[0].copy()
             for mask in factual_masks[1:]:
                 factual = factual | mask
-            return factual & ~_bool_series(df["AllowBelowCost"])
+            return explicitly_blocked | (factual & ~_bool_series(df["AllowBelowCost"]))
 
     if "IsPartnerExportBlocked" in df.columns:
-        return _bool_series(df["IsPartnerExportBlocked"])
+        return explicitly_blocked
 
     masks = []
     for col in ("USD_IsBelowCostFloor", "EUR_IsBelowCostFloor", "IsBelowCostFloor", "IsBelowCalculatedCostFloor", "Is_Below_Cost_Floor"):
@@ -216,7 +224,7 @@ def _below_cost_mask(df: pd.DataFrame) -> pd.Series:
         out = masks[0].copy()
         for mask in masks[1:]:
             out = out | mask
-        return out
+        return explicitly_blocked | out
     raise ValueError("Partner export requires cost-floor status columns so below-cost prices can be removed.")
 
 

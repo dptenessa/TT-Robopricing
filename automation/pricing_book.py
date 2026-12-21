@@ -34,6 +34,7 @@ PRICING_COLUMNS = [
     "EUR_IsBelowCostFloor",
     "USD_IsBelowCostFloor",
     "AllowBelowCost",
+    "IsPartnerExportBlocked",
     # Hidden technical fields below.
     "Provider",
     "ReferenceProvider",
@@ -281,7 +282,9 @@ def normalize_pricing_dataframe(
     else:
         allow = pd.Series(False, index=out.index)
 
-    blocked = (below_eur | below_usd) & ~allow
+    # Preserve the editor's explicit partner-export block independently of
+    # cost-floor approvals. An allowed below-cost price can still be blocked.
+    blocked = previous_blocked | ((below_eur | below_usd) & ~allow)
     reasons = []
     for e, u, b in zip(below_eur, below_usd, blocked):
         if not b:
@@ -296,9 +299,8 @@ def normalize_pricing_dataframe(
     out["EUR_IsBelowCostFloor"] = below_eur.astype(bool)
     out["USD_IsBelowCostFloor"] = below_usd.astype(bool)
     out["AllowBelowCost"] = allow.astype(bool)
-    # Blocking is intentionally not persisted. Partner export derives it from
-    # factual below-floor flags plus AllowBelowCost.
-    out = out.drop(columns=["IsPartnerExportBlocked", "PartnerExportBlockReason"], errors="ignore")
+    out["IsPartnerExportBlocked"] = blocked.astype(bool)
+    out = out.drop(columns=["PartnerExportBlockReason"], errors="ignore")
     return out
 
 

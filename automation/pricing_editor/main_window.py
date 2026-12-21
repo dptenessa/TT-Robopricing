@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import re
+import difflib
 from pathlib import Path
 import pandas as pd
 from datetime import date, datetime, timedelta
@@ -49,6 +50,7 @@ from PySide6.QtWidgets import (
 
 from .canvas import PriceCurveCanvas
 from .state import EditorState, load_promos, load_table
+from .state import _sales_name_norm
 from .timeline_views import DateViewCache
 from .key_date_strip import KeyDateStrip
 try:
@@ -140,6 +142,7 @@ BASE_DIR = FILES.base_dir
 PPG_PATH = FILES.ppg_csv
 PROMOS_PATH = FILES.promos_json
 SALES_VOLUME_PATH = FILES.sales_master_csv
+SALES_DESTINATION_ALIASES_PATH = FILES.inputs_dir / "pricing_editor_sales_destination_aliases.json"
 RECOMMENDATIONS_PATH = FILES.work_dir / "pricing_recommendations" / "recommendations_latest.csv"
 MARKET_INSIGHTS_PATH = FILES.work_dir / "pricing_recommendations" / "market_insights_latest.html"
 MAX_SAVED_EXPORT_DROPDOWN_DATES = None
@@ -2232,6 +2235,8 @@ class MainWindow(QMainWindow):
         )
         self._date_view_loaded_df = edited.copy()
         self.unsaved_edits = False
+        self._price_view_cache.clear()
+        self._load_price_view_data(self._active_key_date)
         effective = (date.fromisoformat(self._active_key_date) + timedelta(days=1)).isoformat()
         if any(c.monotonic_destinations and (not c.start_date or c.start_date <= effective) and effective <= c.end_date for c in campaigns):
             # Editing an anchor changes dependent PA nets. Refresh them before
@@ -3113,6 +3118,84 @@ class MainWindow(QMainWindow):
     def remove_selected_promo(self):
         self._open_promotion_for_selected_date("__REMOVE_PROMO__")
 
+    def _load_sales_destination_aliases(self) -> dict[str, str]:
+        try:
+            payload = json.loads(SALES_DESTINATION_ALIASES_PATH.read_text(encoding="utf-8"))
+            aliases = payload.get("aliases", payload) if isinstance(payload, dict) else {}
+            return {
+                _sales_name_norm(raw): str(target).strip()
+                for raw, target in aliases.items()
+                if _sales_name_norm(raw) and str(target).strip()
+            }
+        except FileNotFoundError:
+            return {}
+        except Exception as exc:
+            print(f"Could not read sales destination aliases {SALES_DESTINATION_ALIASES_PATH}: {exc}")
+            return {}
+
+    def _choose_sales_destination_aliases(self, names: list[str]) -> dict[str, str]:
+        candidates = sorted({
+            str(point.get("sales_destination", "")).strip()
+            for points in self.state.points_by_country.values()
+            for point in points
+            if str(point.get("sales_destination", "")).strip()
+        }, key=str.casefold)
+        if not candidates or not names:
+            return {}
+
+        dialog = QDialog(self)
+        dialog.setWindowTitle("Match sales destinations")
+        dialog.resize(1000, min(680, 180 + 34 * min(len(names), 14)))
+        layout = QVBoxLayout(dialog)
+        layout.addWidget(QLabel(
+            "Some sales destination names are not in the price book. Choose the matching price book destination. "
+            "Your choices will be saved in the inputs folder for future runs."
+        ))
+        table = QTableWidget(len(names), 2, dialog)
+        table.setHorizontalHeaderLabels(["Sales name", "Price book destination"])
+        table.setColumnWidth(0, 420)
+        table.horizontalHeader().setStretchLastSection(True)
+        table.setEditTriggers(QTableWidget.NoEditTriggers)
+        choices: dict[str, QComboBox] = {}
+        for row, name in enumerate(names):
+            table.setItem(row, 0, QTableWidgetItem(name))
+            combo = QComboBox(table)
+            combo.addItem("Skip this name", "")
+            close = difflib.get_close_matches(name, candidates, n=12, cutoff=0.15)
+            ordered = close + [candidate for candidate in candidates if candidate not in close]
+            combo.addItems(ordered)
+            table.setCellWidget(row, 1, combo)
+            choices[name] = combo
+        layout.addWidget(table)
+        buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel, dialog)
+        buttons.button(QDialogButtonBox.Ok).setText("Save selected matches")
+        buttons.accepted.connect(dialog.accept)
+        buttons.rejected.connect(dialog.reject)
+        layout.addWidget(buttons)
+        if dialog.exec() != QDialog.Accepted:
+            return {}
+        return {
+            name: str(combo.currentData() or combo.currentText()).strip()
+            for name, combo in choices.items()
+            if str(combo.currentData() or combo.currentText()).strip()
+            and combo.currentText() != "Skip this name"
+        }
+
+    def _save_sales_destination_aliases(self, aliases: dict[str, str]) -> None:
+        existing: dict[str, str] = {}
+        if SALES_DESTINATION_ALIASES_PATH.exists():
+            try:
+                payload = json.loads(SALES_DESTINATION_ALIASES_PATH.read_text(encoding="utf-8"))
+                existing = payload.get("aliases", payload) if isinstance(payload, dict) else {}
+            except Exception:
+                existing = {}
+        existing.update(aliases)
+        SALES_DESTINATION_ALIASES_PATH.parent.mkdir(parents=True, exist_ok=True)
+        SALES_DESTINATION_ALIASES_PATH.write_text(
+            json.dumps({"aliases": existing}, ensure_ascii=False, indent=2) + "\n",
+            encoding="utf-8",
+        )
+
     def try_auto_load(self):
         self.timeline.set_current_as_of(date.today().isoformat())
 
@@ -3199,7 +3282,16 @@ class MainWindow(QMainWindow):
                 sales_df = pd.read_excel(SALES_VOLUME_PATH)
             sales_df.columns = sales_df.columns.astype(str).str.strip()
             if not sales_df.empty:
+                self.state.sales_destination_aliases = self._load_sales_destination_aliases()
                 self.state.preload_sales_volumes(sales_df)
+                if self.state.unmatched_sales_destinations:
+                    selected = self._choose_sales_destination_aliases(self.state.unmatched_sales_destinations)
+                    if selected:
+                        self._save_sales_destination_aliases(selected)
+                        self.state.sales_destination_aliases.update({
+                            _sales_name_norm(raw): target for raw, target in selected.items()
+                        })
+                        self.state.preload_sales_volumes(sales_df)
         else:
             print("Sales master not found:", SALES_VOLUME_PATH)
 

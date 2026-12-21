@@ -65,7 +65,7 @@ class PriceCurveCanvas(QWidget):
         self.show_promo_markers = False
         self.show_prices = True
         self.setFocusPolicy(Qt.StrongFocus)
-        self.show_competitors = False
+        self.show_competitors = True
         self.title = ""
         self._data_ranges_cache = None
         self._provider_shape_map = {}

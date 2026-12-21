@@ -377,6 +377,8 @@ class EditorState:
     row_index: dict[str, dict[str, Any]] = field(default_factory=dict)
     scope_to_row_ids: dict[str, list[str]] = field(default_factory=dict)
     sales_key_to_row_ids: dict[str, list[str]] = field(default_factory=dict)
+    sales_destination_aliases: dict[str, str] = field(default_factory=dict)
+    unmatched_sales_destinations: list[str] = field(default_factory=list)
     country_floor_points_by_key: dict[tuple[str, str, float], list[dict[str, Any]]] = field(default_factory=dict)
     vat_adjustment_overrides: dict[str, float] = field(default_factory=dict)
     vat_adjustment_share: float = 1.0
@@ -1449,6 +1451,7 @@ class EditorState:
         for _, row in work.iterrows():
             destination_raw = self._sales_text(row.get("Destination"))
             destination = canonical_sales_destination(destination_raw)
+            destination = self.sales_destination_aliases.get(_sales_name_norm(destination), destination)
             package = self._sales_text(row.get("PackageSize"))
             days = pd.to_numeric(row.get("ValidityDays"), errors="coerce")
             quantity = pd.to_numeric(row.get("Quantity"), errors="coerce")
@@ -1485,6 +1488,7 @@ class EditorState:
 
     def preload_sales_volumes(self, df: pd.DataFrame) -> None:
         self.sales_by_scope = {}
+        self.unmatched_sales_destinations = []
 
         if df.empty:
             return
@@ -1499,6 +1503,15 @@ class EditorState:
             print("Sales data ignored; expected Destination, ValidityDays, PackageSize, UnitsSoldLastMonth and Price.")
             return
 
+        # Also apply aliases to already-standardized sales files.
+        df = df.copy()
+        df["Destination"] = df["Destination"].map(
+            lambda value: self.sales_destination_aliases.get(
+                _sales_name_norm(canonical_sales_destination(value)),
+                canonical_sales_destination(value),
+            )
+        )
+
         df = add_currency_price_columns(
             df,
             currency_hint=DEFAULT_CURRENCY,
@@ -1509,9 +1522,15 @@ class EditorState:
         matched_rows = 0
         unmatched_rows = 0
         unmatched_examples: list[str] = []
+        known_destinations = {
+            key.split("|", 1)[0] for key in self.sales_key_to_row_ids if "|" in key
+        }
         for _, row in df.iterrows():
+            destination_name = canonical_sales_destination(row.get("Destination", ""))
+            if _sales_name_norm(destination_name) not in known_destinations:
+                self.unmatched_sales_destinations.append(destination_name)
             sales_key = build_sales_sku_key(
-                row.get("Destination", ""),
+                destination_name,
                 row.get("ValidityDays", None),
                 row.get("PackageSize", ""),
             )
@@ -1553,6 +1572,7 @@ class EditorState:
             print("Unmatched sales SKU examples:")
             for example in unmatched_examples:
                 print("  -", example)
+        self.unmatched_sales_destinations = sorted(set(self.unmatched_sales_destinations), key=str.casefold)
 
     def _sales_price_for_impact(self, sales_key: str) -> float | None:
         sales_key = str(sales_key).strip()

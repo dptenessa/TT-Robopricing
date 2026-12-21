@@ -333,6 +333,14 @@ def project_dataframe(
     for column in passthrough:
         if column in simulated:
             projected[column] = simulated[column].to_numpy(copy=False)
+    positions = defaultdict(deque)
+    for index, row in zip(projected.index, projected.to_dict(orient="records")):
+        positions[_row_identity(row)].append(index)
+    for change in date_prices:
+        if "is_partner_export_blocked" in change:
+            indexes = positions.get(_row_identity(change.get("row", {})))
+            if indexes:
+                projected.at[indexes[0], "IsPartnerExportBlocked"] = change["is_partner_export_blocked"]
     return projected, preview
 
 
@@ -403,6 +411,8 @@ def save_key_date_changes(
                                   ("PromoNet_EUR", "promo_net_eur"), ("PromoNet_USD", "promo_net_usd"), ("_ManualPALinks", "manual_pa_links")):
                 if source in change:
                     candidate.at[index, field] = change[source]
+            if "is_partner_export_blocked" in change:
+                candidate.at[index, "IsPartnerExportBlocked"] = change["is_partner_export_blocked"]
         displayed = {_row_identity(row): row for row in displayed_df.to_dict(orient="records")}
         normalize = normalize_price or float
         for row in edited_df.to_dict(orient="records"):
@@ -416,6 +426,8 @@ def save_key_date_changes(
                 previous = pd.to_numeric(original_display.get(field), errors="coerce")
                 if pd.notna(value) and (pd.isna(previous) or abs(float(value) - normalize(float(previous))) > 1e-6):
                     candidate.at[index, field] = float(value)
+            if bool(row.get("IsPartnerExportBlocked", False)) != bool(original_display.get("IsPartnerExportBlocked", False)):
+                candidate.at[index, "IsPartnerExportBlocked"] = bool(row.get("IsPartnerExportBlocked", False))
             promo_fields = ("PromoCode", "PromoType", "PromoValue", "PromoLabel", "PromoNet_EUR", "PromoNet_USD", "_ManualPALinks")
             def same(field):
                 a, b = row.get(field), original_display.get(field)
@@ -480,7 +492,7 @@ def save_key_date_changes(
             campaign = None
         expiry = (date.fromisoformat(campaign.end_date) + timedelta(days=1)).isoformat() if campaign else ""
         changes = []
-        for field in ("Price_EUR", "Price_USD", "PromoCode", "PromoType", "PromoValue", "PromoLabel", "PromoNet_EUR", "PromoNet_USD", "_ManualPALinks"):
+        for field in ("Price_EUR", "Price_USD", "PromoCode", "PromoType", "PromoValue", "PromoLabel", "PromoNet_EUR", "PromoNet_USD", "IsPartnerExportBlocked", "_ManualPALinks"):
             new_value = row.get(field, None)
             old_value = original.get(field, None)
             if field in {"Price_EUR", "Price_USD", "PromoValue", "PromoNet_EUR", "PromoNet_USD"}:
@@ -494,6 +506,11 @@ def save_key_date_changes(
                     continue
                 new_value = round(float(new_value), 2) if pd.notna(new_value) else None
                 old_value = round(float(old_value), 2) if pd.notna(old_value) else None
+            elif field == "IsPartnerExportBlocked":
+                new_value = str(new_value).strip().lower() in {"true", "1", "yes"}
+                old_value = str(old_value).strip().lower() in {"true", "1", "yes"}
+                if new_value == old_value:
+                    continue
             else:
                 new_value = "" if pd.isna(new_value) else str(new_value).strip()
                 old_value = "" if pd.isna(old_value) else str(old_value).strip()

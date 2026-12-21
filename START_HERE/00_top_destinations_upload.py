@@ -187,7 +187,7 @@ destinations = {
     "TW": "JP,KR,TH,USA,SG,HK",
     "TZ": "KE,MU,ZA,AE,RW,GB",
     "UA": "PL,DE,TR,RO,CZ,IT",
-    "US": "DE,JP,IT,ES,FR,ME",
+    "US": "DE,JP,IT,ES,GB,TH",
     "UY": "AR,BR,USA,ES,CL,PY",
     "UZ": "KZ,RU,TR,KG,AE,TJ",
     "VE": "CO,USA,ES,PR,BR,MX",

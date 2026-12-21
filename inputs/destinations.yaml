@@ -644,21 +644,21 @@ destinations:
     coverage:
     - CD
     partner_class: COUNTRY
-    amdocs_code: "Democratic Republic of the Congo"
+    amdocs_code: "Congo"
     translations:
-      en: Democratic Republic of the Congo
-      hr: Kongo - Kinshasa
+      en: Congo
+      hr: Kongo
       de: Kongo
-      fr: République démocratique du Congo
-      ja: コンゴ民主共和国
-      it: Repubblica Democratica del Congo
-      es: Congo (República Democrática del)
-      pt: República Democrática do Congo
-      pl: "Demokratyczna Republika Konga"
-      cs: "Kongo – Kinshasa"
-      hu: "Kongó – Kinshasa"
-      gr: "Κονγκό - Κινσάσα"
-      sk: "Konžská demokratická republika"
+      fr: Congo
+      ja: コンゴ
+      it: Congo
+      es: Congo
+      pt: Congo
+      pl: "Kongo"
+      cs: "Kongo"
+      hu: "Kongó"
+      gr: "Κονγκό"
+      sk: "Kongo"
   CH:
     type: country
     coverage:
@@ -765,13 +765,13 @@ destinations:
     coverage:
     - CN
     partner_class: COUNTRY
-    amdocs_code: "People's Republic of China"
+    amdocs_code: "China"
     translations:
-      en: People's Republic of China
+      en: China
       hr: Kina
       de: China
       fr: Chine
-      ja: 中華人民共和国
+      ja: 中国
       it: Cina
       es: China
       pt: China
@@ -1356,9 +1356,9 @@ destinations:
     coverage:
     - GM
     partner_class: COUNTRY
-    amdocs_code: "Republic of The Gambia"
+    amdocs_code: "Gambia"
     translations:
-      en: Republic of The Gambia
+      en: Gambia
       hr: Gambija
       de: Gambia
       fr: Gambie
@@ -1660,13 +1660,13 @@ destinations:
     coverage:
     - IR
     partner_class: COUNTRY
-    amdocs_code: "Islamic Republic of Iran"
+    amdocs_code: "Iran"
     translations:
-      en: Islamic Republic of Iran
+      en: Iran
       hr: Iran
       de: Iran
       fr: Iran
-      ja: イラン・イスラム共和国
+      ja: イラン
       it: Iran
       es: Irán
       pt: Irão
@@ -2080,6 +2080,13 @@ destinations:
     amdocs_code: "Lesotho"
     translations:
       en: Lesotho
+      hr: Lesoto
+      de: Lesotho
+      fr: Lesotho
+      ja: レソト
+      it: Lesotho
+      es: Lesoto
+      pt: Lesoto
       pl: "Lesotho"
       cs: "Lesotho"
       hu: "Lesotho"
@@ -2216,11 +2223,11 @@ destinations:
     partner_class: COUNTRY
     amdocs_code: "Moldova, Republic of"
     translations:
-      en: Moldova, Republic of
+      en: Moldova
       hr: Moldavija
       de: Moldawien
       fr: Moldavie
-      ja: モルドバ共和国
+      ja: モルドバ
       it: Moldavia
       es: Moldavia
       pt: Moldávia
@@ -2274,9 +2281,9 @@ destinations:
     coverage:
     - MK
     partner_class: COUNTRY
-    amdocs_code: "The Republic of North Macedonia"
+    amdocs_code: "North Macedonia"
     translations:
-      en: The Republic of North Macedonia
+      en: North Macedonia
       hr: Sjeverna Makedonija
       de: Nordmazedonien
       fr: Macédoine du Nord
@@ -3507,12 +3514,12 @@ destinations:
     coverage:
     - TZ
     partner_class: COUNTRY
-    amdocs_code: "United Republic of Tanzania"
+    amdocs_code: "Tanzania"
     translations:
-      en: United Republic of Tanzania
+      en: Tanzania
       hr: Tanzanija
-      de: Tansania, Vereinigte Republik
-      fr: République unie de Tanzanie
+      de: Tansania
+      fr: Tanzanie
       ja: タンザニア
       it: Tanzania
       es: Tanzania
@@ -3968,19 +3975,19 @@ destinations:
     partner_class: LARGE_REGION
     amdocs_code: "EUROPA"
     translations:
-      en: Europe
-      hr: Evropa
-      de: Europa
-      fr: Europe
-      ja: ヨーロッパ
-      it: Europa
-      es: Europa
-      pt: Europa
-      pl: "Europa"
-      cs: "Evropa"
-      hu: "Európa"
-      gr: "Ευρώπη"
-      sk: "Európa"
+      en: Europe extended
+      hr: Europa proširena
+      de: Europa erweitert
+      fr: Europe étendue
+      ja: ヨーロッパ（拡張）
+      it: Europa estesa
+      es: Europa extendida
+      pt: Europa estendida
+      pl: "Europa rozszerzona"
+      cs: "Evropa rozšířená"
+      hu: "Kiterjesztett Európa"
+      gr: "Διευρυμένη Ευρώπη"
+      sk: "Rozšírená Európa"
   EU_UK_NOR:
     type: region
     members:
@@ -4019,19 +4026,19 @@ destinations:
     partner_class: LARGE_REGION
     amdocs_code: "EU_UK_NOR"
     translations:
-      en: EU+UK+NOR
-      hr: EU+UK+NOR
-      de: EU+UK+NOR
-      fr: EU+UK+NOR
-      ja: EU+UK+NOR
-      it: EU+UK+NOR
-      es: EU+UK+NOR
-      pt: EU+UK+NOR
-      pl: "UE+UK+NOR"
-      cs: "EU+UK+NOR"
-      hu: "EU+UK+NOR"
-      gr: "ΕΕ+ΗΒ+ΝΟΡ"
-      sk: "EÚ+UK+NOR"
+      en: Europe
+      hr: Evropa
+      de: Europa
+      fr: Europe
+      ja: ヨーロッパ
+      it: Europa
+      es: Europa
+      pt: Europa
+      pl: "Europa"
+      cs: "Evropa"
+      hu: "Európa"
+      gr: "Ευρώπη"
+      sk: "Európa"
   NORTH_AMERICA:
     type: region
     members:
