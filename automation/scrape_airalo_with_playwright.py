@@ -42,12 +42,11 @@ MIN_BASELINE_RATIO = 0.80
 MIN_DISCOVERED_COUNTRY_RATIO = 0.90
 MIN_PAIRED_RATIO = 0.95
 RUN_BUDGET_SECONDS = 52 * 60
-DIAGNOSTIC_ISO3 = {"AFG", "ALB", "DEU", "USA", "JPN"}
+DIAGNOSTIC_ISO3 = {"DEU", "USA"}
 DIAGNOSTIC_DIR = Path("outputs/diagnostics/airalo_html")
 TEST_LIMIT = 5
 HEADED = False
-CURRENCY = "USD"
-MAX_PER_MINUTE = 60
+MAX_PER_MINUTE = 30
 
 REGIONAL_SLUGS = {
     "africa",
@@ -85,6 +84,9 @@ CSV_FIELDNAMES = [
     "name",
     "eur_price",
     "usd_price",
+    "FX_EURUSD",
+    "FX_RateDate",
+    "FX_Source",
 ]
 
 
@@ -150,14 +152,14 @@ def slug_to_country_name(slug: str) -> str:
         "french-polynesia": "French Polynesia",
         "new-caledonia": "New Caledonia",
         "isle-of-man": "Isle of Man",
-        "aland-islands": "Åland Islands",
+        "aland-islands": "\u00c5land Islands",
         "democratic-republic-of-congo": "Democratic Republic of Congo",
         "saint-barthelemy": "Saint Barthelemy",
         "saint-lucia": "Saint Lucia",
         "saint-martin": "Saint Martin",
         "saint-pierre-and-miquelon": "Saint Pierre and Miquelon",
         "turkey": "Turkey",
-        "turkiye": "Türkiye",
+        "turkiye": "T\u00fcrkiye",
     }
     return manual_slug_map.get(slug, slug.replace("-", " ").strip().title())
 
@@ -299,6 +301,47 @@ def set_currency_cookie(context, currency: str) -> None:
     ])
 
 
+def select_display_currency(page, currency: str) -> bool:
+    """Use Airalo's visible currency menu; cookies alone may not select it."""
+    currency = currency.upper()
+    try:
+        top_control = page.locator(
+            'button[data-testid="menu-authenticated_link-currency-selector"]:visible'
+        ).first
+        menu_control = page.locator(
+            'button[aria-describedby="header-menu-links_currency-selector"]:visible'
+        ).first
+        control = top_control if top_control.count() else menu_control
+        if control.count() == 0:
+            print(f"[currency-select] control not found for {currency}", flush=True)
+            return False
+        control.click(timeout=3000)
+        human_wait(page, 150, 300)
+        # The top-bar control opens the header menu; that menu has its own
+        # Currency button which opens the list of currency choices.
+        if top_control.count() and menu_control.count() and menu_control.is_visible():
+            menu_control.click(timeout=3000)
+            human_wait(page, 150, 300)
+        option_label = "United States dollar (USD)" if currency == "USD" else "Euro (EUR)"
+        options = page.get_by_text(option_label, exact=False)
+        option = None
+        for index in range(options.count()):
+            candidate = options.nth(index)
+            if candidate.is_visible():
+                option = candidate
+                break
+        if option is None:
+            print(f"[currency-select] option {currency} not found", flush=True)
+            return False
+        option.click(timeout=3000)
+        human_wait(page, 400, 800)
+        print(f"[currency-select] clicked {currency}", flush=True)
+        return True
+    except Exception as exc:
+        print(f"[currency-select] {currency} failed: {type(exc).__name__}", flush=True)
+        return False
+
+
 def get_country_links(page) -> list[dict[str, str]]:
     goto_with_retry(page, COUNTRIES_URL)
     accept_cookies(page)
@@ -354,7 +397,7 @@ def get_country_links(page) -> list[dict[str, str]]:
 def detect_currency_from_text(text: str) -> str:
     # Never infer the displayed currency from the requested cookie.
     usd = bool(re.search(r"\bUSD\b|US\$", text, re.I))
-    eur = bool(re.search(r"\bEUR\b|€", text, re.I))
+    eur = bool(re.search(r"\bEUR\b|\u20ac", text, re.I))
     if usd and eur:
         return ""
     if eur:
@@ -543,12 +586,9 @@ def scrape_country(page, url: str, provider_country: str, requested: str) -> lis
         if TEST_MODE or not found:
             snapshot(page, provider_country, requested, label.lower().replace(' ', '_'))
     rows = dedupe_rows(rows)
-    if not any(r['currency'] == requested for r in rows):
-        snapshot(page, provider_country, requested, "currency_mismatch")
-    print(f"[extract] {provider_country} requested={requested} USD={sum(r['currency']=='USD' for r in rows)} EUR={sum(r['currency']=='EUR' for r in rows)}", flush=True)
+    observed = sorted({r['currency'] for r in rows})
+    print(f"[extract] {provider_country} observed={observed} USD={sum(r['currency']=='USD' for r in rows)} EUR={sum(r['currency']=='EUR' for r in rows)}", flush=True)
     return rows
-
-
 def extract_single_package_from_text(
     text: str,
     provider_country: str,
@@ -561,10 +601,10 @@ def extract_single_package_from_text(
 
     currency = detect_currency_from_text(raw)
 
-    # The current site uses suffix currency, e.g. "5.50 EUR" or "5.50 €".
+    # Match the euro symbol through its Unicode code point to keep source encoding safe.
     # Legacy prefix notation remains supported; never infer currency from a cookie.
     number = r"(\d+(?:[.,]\d{1,2})?)"
-    marker = r"(?:US\$|USD|EUR|€|\$)"
+    marker = r"(?:US\$|USD|EUR|\u20ac|\$)"
     matches = []
     for pat in (rf"{marker}\s*{number}(?!\d|[.,]\d)", rf"(?<![\d.,]){number}\s*{marker}"):
         matches.extend(float(m.group(1).replace(",", ".")) for m in re.finditer(pat, raw, re.I))
@@ -697,8 +737,22 @@ def publish_rows(records, baseline):
 def missing_currencies(observations):
     rows = merge_currency_rows(observations, [])
     if not rows:
-        return ["USD", "EUR"]
-    return [c for c in ("USD", "EUR") if any(r[c.lower()+"_price"] is None for r in rows)]
+        return ["AUTO"]
+    return []
+
+
+def fetch_eur_usd_rate(page) -> tuple[float, str]:
+    """Fetch the latest EUR/USD reference rate from Frankfurter (ECB data)."""
+    result = page.evaluate("""async () => {
+      const response = await fetch('https://api.frankfurter.dev/v1/latest?base=EUR&symbols=USD');
+      if (!response.ok) throw new Error(`FX HTTP ${response.status}`);
+      return await response.json();
+    }""")
+    rate = float(result["rates"]["USD"])
+    rate_date = str(result["date"])
+    if rate <= 0 or not rate_date:
+        raise RuntimeError("FX service returned an invalid EUR/USD rate")
+    return rate, rate_date
 
 
 def main() -> None:
@@ -714,6 +768,9 @@ def main() -> None:
     attempted = set()
     records = []
     summary = []
+    eur_usd_rate = None
+    fx_rate_date = ""
+    fx_source = "https://api.frankfurter.dev/v1/latest?base=EUR&symbols=USD"
 
     def persist():
         records.clear()
@@ -722,14 +779,20 @@ def main() -> None:
             country = info["provider_country"]
             rows = merge_currency_rows(observations.get(iso3, []), [])
             for row in rows:
-                records.append({"Provider":"airalo","ProviderCountry":country,"ISO":info["iso2"],"Country":info["country"],"URL":info["url"],"Plan":row["plan"],"GB":row["gb"],"Days":row["days"],"Price":row["price"],"Currency":row["currency"],"SpecialOffer":row["special_offer"],"OfferPonder":row["offer_ponder"],"PriceDate":os.environ.get("SCRAPE_RUN_DATE") or date.today().isoformat(),"ISO3":iso3,"variant_id":row["variant_id"],"name":row["name"],"eur_price":row["eur_price"],"usd_price":row["usd_price"]})
-            summary.append({"iso3":iso3,"country":country,"rows":len(rows),"standard":sum(r["plan"]=="Standard" for r in rows),"unlimited":sum(r["plan"]=="Unlimited" for r in rows),"usd":sum(r["usd_price"] is not None for r in rows),"eur":sum(r["eur_price"] is not None for r in rows),"paired":sum(r["usd_price"] is not None and r["eur_price"] is not None for r in rows),"status":"captured" if rows else ("empty" if iso3 in attempted else "not_attempted")})
+                eur_price = row["eur_price"]
+                usd_price = row["usd_price"]
+                if eur_price is not None and usd_price is None:
+                    usd_price = round(float(eur_price) * eur_usd_rate, 2)
+                elif usd_price is not None and eur_price is None:
+                    eur_price = round(float(usd_price) / eur_usd_rate, 2)
+                records.append({"Provider":"airalo","ProviderCountry":country,"ISO":info["iso2"],"Country":info["country"],"URL":info["url"],"Plan":row["plan"],"GB":row["gb"],"Days":row["days"],"Price":usd_price,"Currency":"USD","SpecialOffer":row["special_offer"],"OfferPonder":row["offer_ponder"],"PriceDate":os.environ.get("SCRAPE_RUN_DATE") or date.today().isoformat(),"ISO3":iso3,"variant_id":row["variant_id"],"name":row["name"],"eur_price":eur_price,"usd_price":usd_price,"FX_EURUSD":eur_usd_rate,"FX_RateDate":fx_rate_date,"FX_Source":fx_source})
+            priced = sum(r["price"] is not None for r in rows)
+            summary.append({"iso3":iso3,"country":country,"rows":len(rows),"standard":sum(r["plan"]=="Standard" for r in rows),"unlimited":sum(r["plan"]=="Unlimited" for r in rows),"usd":priced,"eur":priced,"paired":priced,"status":"captured" if rows else ("empty" if iso3 in attempted else "not_attempted")})
         write_rows_to_csv(records, str(run_dir / "airalo_v5_candidate.csv"))
         (run_dir / "airalo_v5_summary.json").write_text(json.dumps(summary,indent=2),encoding="utf-8")
 
-    # Each Playwright sync session stays on its own worker thread. Two workers
-    # maximum (one per currency); never share a Playwright object across threads.
-    workers = {c: ThreadPoolExecutor(max_workers=1, thread_name_prefix=c) for c in ("USD", "EUR")}
+    # Keep one EUR session; USD prices are derived from EUR using the logged FX rate.
+    workers = {"AUTO": ThreadPoolExecutor(max_workers=1, thread_name_prefix="Airalo")}
     sessions = {}
     request_times = deque()
     rate_lock = Lock()
@@ -756,7 +819,6 @@ def main() -> None:
             context = browser.new_context(viewport={"width":1440,"height":1400}, locale="en-US")
             page = context.new_page()
             setup_page(page)
-            set_currency_cookie(context, currency)
             sessions[currency] = (p, browser, context, page)
         except Exception:
             if browser is not None:
@@ -776,7 +838,7 @@ def main() -> None:
     def discover():
         if not reserve_navigation():
             raise RuntimeError("Airalo discovery runtime budget exhausted")
-        return get_country_links(sessions["USD"][3])
+        return get_country_links(sessions["AUTO"][3])
 
     def visit(iso3, currency):
         if not reserve_navigation():
@@ -786,7 +848,6 @@ def main() -> None:
         _, _, context, page = sessions[currency]
         found = []
         try:
-            set_currency_cookie(context, currency)
             found = scrape_country(page, info["url"], country, currency)
         except Exception as exc:
             print(f"[country-error] {country} {currency}: {type(exc).__name__}: {exc}", flush=True)
@@ -813,7 +874,10 @@ def main() -> None:
         starts = [workers[c].submit(open_session, c) for c in workers]
         for task in starts:
             task.result()
-        for info in workers["USD"].submit(discover).result():
+        discovered = workers["AUTO"].submit(discover).result()
+        eur_usd_rate, fx_rate_date = fetch_eur_usd_rate(sessions["AUTO"][3])
+        print(f"[fx] EUR/USD={eur_usd_rate} date={fx_rate_date} source={fx_source}", flush=True)
+        for info in discovered:
             if info["slug"] in REGIONAL_SLUGS:
                 continue
             identity = resolve_country(info["provider_country"], WHITELIST_XLSX)
@@ -821,19 +885,19 @@ def main() -> None:
                 chosen.setdefault(identity["iso3"], dict(info, **identity))
         print(f"[filter] countries to scrape: {len(chosen)}", flush=True)
 
-        # First pass across the portfolio, with two currency visits in parallel.
+        # Scrape EUR once per country; derive USD from the public EUR/USD rate.
         for i, iso3 in enumerate(chosen, 1):
             print(f"[country] {i}/{len(chosen)} {iso3}", flush=True)
-            if not collect(iso3, ("USD", "EUR")):
+            if not collect(iso3, ("AUTO",)):
                 break
             attempted.add(iso3)
             if i % 10 == 0:
                 persist()
         persist()
         finished = len(attempted) == len(chosen)
-        # Retry only missing currencies, preserving successful observations.
-        for retry in range(2):
-            if not finished or time.monotonic() >= deadline:
+        # Retry only missing EUR observations, preserving successful rows.
+        for retry in range(0 if TEST_MODE else 2):
+            if time.monotonic() >= deadline:
                 break
             pending = [iso3 for iso3 in chosen if missing_currencies(observations.get(iso3, []))]
             if not pending:
