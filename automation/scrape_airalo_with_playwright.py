@@ -875,7 +875,9 @@ def main() -> None:
         for task in starts:
             task.result()
         discovered = workers["AUTO"].submit(discover).result()
-        eur_usd_rate, fx_rate_date = fetch_eur_usd_rate(sessions["AUTO"][3])
+        eur_usd_rate, fx_rate_date = workers["AUTO"].submit(
+            fetch_eur_usd_rate, sessions["AUTO"][3]
+        ).result()
         print(f"[fx] EUR/USD={eur_usd_rate} date={fx_rate_date} source={fx_source}", flush=True)
         for info in discovered:
             if info["slug"] in REGIONAL_SLUGS:
