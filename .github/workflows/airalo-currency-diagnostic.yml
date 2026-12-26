@@ -38,6 +38,7 @@ jobs:
         env:
           AIRALO_TEST_MODE: "1"
           AIRALO_STANDALONE_DIAGNOSTIC: "1"
+          AIRALO_TEST_RETRIES: "1"
         run: python automation/scrape_airalo_with_playwright.py
 
       - name: Upload Airalo diagnostic artifacts

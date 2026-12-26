@@ -791,7 +791,7 @@ def main() -> None:
                     eur_price = round(float(usd_price) / eur_usd_rate, 2)
                 records.append({"Provider":"airalo","ProviderCountry":country,"ISO":info["iso2"],"Country":info["country"],"URL":info["url"],"Plan":row["plan"],"GB":row["gb"],"Days":row["days"],"Price":usd_price,"Currency":"USD","SourcePrice":source_price,"SourceCurrency":source_currency,"SpecialOffer":row["special_offer"],"OfferPonder":row["offer_ponder"],"PriceDate":os.environ.get("SCRAPE_RUN_DATE") or date.today().isoformat(),"ISO3":iso3,"variant_id":row["variant_id"],"name":row["name"],"eur_price":eur_price,"usd_price":usd_price,"FX_EURUSD":eur_usd_rate,"FX_RateDate":fx_rate_date,"FX_Source":fx_source})
             priced = sum(r["price"] is not None for r in rows)
-            summary.append({"iso3":iso3,"country":country,"rows":len(rows),"standard":sum(r["plan"]=="Standard" for r in rows),"unlimited":sum(r["plan"]=="Unlimited" for r in rows),"usd":priced,"eur":priced,"paired":priced,"status":"captured" if rows else ("empty" if iso3 in attempted else "not_attempted")})
+            summary.append({"iso3":iso3,"country":country,"url":info["url"],"rows":len(rows),"standard":sum(r["plan"]=="Standard" for r in rows),"unlimited":sum(r["plan"]=="Unlimited" for r in rows),"usd":priced,"eur":priced,"paired":priced,"status":"captured" if rows else ("empty" if iso3 in attempted else "not_attempted")})
         write_rows_to_csv(records, str(run_dir / "airalo_v5_candidate.csv"))
         (run_dir / "airalo_v5_summary.json").write_text(json.dumps(summary,indent=2),encoding="utf-8")
 
@@ -888,7 +888,10 @@ def main() -> None:
                 continue
             identity = resolve_country(info["provider_country"], WHITELIST_XLSX)
             if identity and identity["iso3"] in allowed_iso3 and (not TEST_MODE or identity["iso3"] in DIAGNOSTIC_ISO3):
-                chosen.setdefault(identity["iso3"], dict(info, **identity))
+                country_info = dict(info, **identity)
+                if TEST_MODE and identity["iso3"] == "DEU":
+                    country_info["url"] = f"{BASE_URL}/germany-esim"
+                chosen.setdefault(identity["iso3"], country_info)
         print(f"[filter] countries to scrape: {len(chosen)}", flush=True)
 
         # Scrape EUR once per country; derive USD from the public EUR/USD rate.
@@ -902,7 +905,8 @@ def main() -> None:
         persist()
         finished = len(attempted) == len(chosen)
         # Retry only missing EUR observations, preserving successful rows.
-        for retry in range(0 if TEST_MODE else 2):
+        retry_count = int(os.environ.get("AIRALO_TEST_RETRIES", "0")) if TEST_MODE else 2
+        for retry in range(retry_count):
             if time.monotonic() >= deadline:
                 break
             pending = [iso3 for iso3 in chosen if missing_currencies(observations.get(iso3, []))]
