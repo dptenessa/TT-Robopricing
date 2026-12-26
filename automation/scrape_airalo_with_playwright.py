@@ -76,6 +76,8 @@ CSV_FIELDNAMES = [
     "Days",
     "Price",
     "Currency",
+    "SourcePrice",
+    "SourceCurrency",
     "SpecialOffer",
     "OfferPonder",
     "PriceDate",
@@ -781,11 +783,13 @@ def main() -> None:
             for row in rows:
                 eur_price = row["eur_price"]
                 usd_price = row["usd_price"]
+                source_price = row["price"]
+                source_currency = row["currency"]
                 if eur_price is not None and usd_price is None:
                     usd_price = round(float(eur_price) * eur_usd_rate, 2)
                 elif usd_price is not None and eur_price is None:
                     eur_price = round(float(usd_price) / eur_usd_rate, 2)
-                records.append({"Provider":"airalo","ProviderCountry":country,"ISO":info["iso2"],"Country":info["country"],"URL":info["url"],"Plan":row["plan"],"GB":row["gb"],"Days":row["days"],"Price":usd_price,"Currency":"USD","SpecialOffer":row["special_offer"],"OfferPonder":row["offer_ponder"],"PriceDate":os.environ.get("SCRAPE_RUN_DATE") or date.today().isoformat(),"ISO3":iso3,"variant_id":row["variant_id"],"name":row["name"],"eur_price":eur_price,"usd_price":usd_price,"FX_EURUSD":eur_usd_rate,"FX_RateDate":fx_rate_date,"FX_Source":fx_source})
+                records.append({"Provider":"airalo","ProviderCountry":country,"ISO":info["iso2"],"Country":info["country"],"URL":info["url"],"Plan":row["plan"],"GB":row["gb"],"Days":row["days"],"Price":usd_price,"Currency":"USD","SourcePrice":source_price,"SourceCurrency":source_currency,"SpecialOffer":row["special_offer"],"OfferPonder":row["offer_ponder"],"PriceDate":os.environ.get("SCRAPE_RUN_DATE") or date.today().isoformat(),"ISO3":iso3,"variant_id":row["variant_id"],"name":row["name"],"eur_price":eur_price,"usd_price":usd_price,"FX_EURUSD":eur_usd_rate,"FX_RateDate":fx_rate_date,"FX_Source":fx_source})
             priced = sum(r["price"] is not None for r in rows)
             summary.append({"iso3":iso3,"country":country,"rows":len(rows),"standard":sum(r["plan"]=="Standard" for r in rows),"unlimited":sum(r["plan"]=="Unlimited" for r in rows),"usd":priced,"eur":priced,"paired":priced,"status":"captured" if rows else ("empty" if iso3 in attempted else "not_attempted")})
         write_rows_to_csv(records, str(run_dir / "airalo_v5_candidate.csv"))
