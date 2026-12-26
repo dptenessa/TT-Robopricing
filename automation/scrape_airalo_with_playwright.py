@@ -889,8 +889,6 @@ def main() -> None:
             identity = resolve_country(info["provider_country"], WHITELIST_XLSX)
             if identity and identity["iso3"] in allowed_iso3 and (not TEST_MODE or identity["iso3"] in DIAGNOSTIC_ISO3):
                 country_info = dict(info, **identity)
-                if TEST_MODE and identity["iso3"] == "DEU":
-                    country_info["url"] = f"{BASE_URL}/germany-esim"
                 chosen.setdefault(identity["iso3"], country_info)
         print(f"[filter] countries to scrape: {len(chosen)}", flush=True)
 
